@@ -342,7 +342,7 @@ PJM_LOAD_FETCH = {
 }
 # Public anonymous key the dataminer2.pjm.com web app ships to every browser — not a secret.
 # Override with your own PJM_API_KEY if you have one.
-PJM_SUBSCRIPTION_KEY = os.environ.get('PJM_API_KEY') or '6a75d9f6d933401dbb4f36f8e70b95b3'
+PJM_SUBSCRIPTION_KEY = os.environ.get('PJM_API_KEY') or '97999a33ce8f44ed810ff34e3e6b6a85'
 
 # --- Which years each crawl RE-FETCHES (EDIT THESE per run) ---
 # Only years listed here are fetched — overwriting/creating their per-year files. Every other
