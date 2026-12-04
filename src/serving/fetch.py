@@ -22,8 +22,7 @@ from datetime import date
 
 import pandas as pd
 
-from src.config import (CRAWLER_CONFIG, LOAD_ESTIMATED_DIVISOR, FORECAST_PATH,
-                        CONGESTION_CONFIG)
+from src.config import CRAWLER_CONFIG, LOAD_ESTIMATED_DIVISOR, FORECAST_PATH
 from src.data_crawler import open_meteo as om
 from src.data_crawler import open_meteo_forecast as omf
 from src.data_crawler.aligner import merge_and_align
@@ -32,20 +31,15 @@ from src.data_crawler.pipeline import load_metered, load_preliminary, _fetch_or_
 from src.data_processor import clean_and_engineer, clean_forecast
 
 
-# The daily job runs ONE arm per zone now (src.config.SERVING_ARM), so a scheduled run fetches
-# once and this window only matters on a retry or a manual run following a failed scheduled
-# one. It was earned when the job served two congestion arms per zone: MATRIX_TAG is baked from
-# PJM_CONGESTION at config import, so each arm was its own process and each would otherwise
-# re-pull two years of PJM load, both Open-Meteo archives and the DA marginal value to produce
-# byte-identical inputs.
-#
-# Kept because the asymmetry still favours it: a stale-by-minutes reuse costs a few seconds of
+# The daily job runs one process per zone, so a scheduled run fetches once and this window only
+# matters on a retry or a manual run following a failed scheduled one. Kept because the
+# asymmetry favours it: a stale-by-minutes reuse costs a few seconds of
 # accuracy on data that updates hourly, and an unnecessary refetch costs quota on APIs we do
 # not own. Freshness is checked PER ARTIFACT rather than behind one flag, so a run that needs
 # only some of them refreshes only those.
 #
-# 180 min is far longer than a daily job takes end to end and far shorter than a day, so
-# consecutive arms share one fetch while tomorrow's run always fetches afresh.
+# 180 min is far longer than a daily job takes end to end and far shorter than a day, so a
+# same-day rerun shares one fetch while tomorrow's run always fetches afresh.
 REUSE_MAX_AGE_MIN = 180
 
 
@@ -115,9 +109,8 @@ def fetch_recent(zone, days=45, data_root='data', reuse=True):
                                    forecast_dir, cleaned_dir, data_root)
 
     # 5. Day-Ahead marginal value → congestion.csv, where _load_congestion reads it. Checked on
-    # its own timestamp: only the cong arm writes it, so reusing the frame above says nothing
-    # about whether THIS file is current.
-    if CONGESTION_CONFIG['enabled'] and not (reuse and _fresh(cong_path)):
+    # its own timestamp, separately from the frame above.
+    if not (reuse and _fresh(cong_path)):
         from src.data_crawler.pjm_marginal_value import fetch_marginal_value, clean_marginal_value
         fetch_marginal_value(years, raw_dir)
         clean_marginal_value(raw_dir, cong_path)

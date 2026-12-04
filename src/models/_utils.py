@@ -2,39 +2,32 @@ import os
 
 import numpy as np
 
-from src.config import DATASET, MATRIX_TAG, TARGET_TAG
+from src.config import DATASET, split_tag
 
 
-def run_tag(cfg):
-    """The run's directory name: the split description, plus the feature-set tag.
+def run_tag(cfg=None, dataset=None):
+    """The run's directory name: the split dates, config.split_tag(dataset).
 
-    MATRIX_TAG is part of it so that models trained under different feature sets land in
-    DIFFERENT directories instead of overwriting each other. Without it, turning the
-    congestion block on and retraining would destroy the previous 16 models — and, worse,
-    leave no way to A/B the two feature sets, since the comparison needs both on disk at
-    once. It also keeps serving honest: a run dir's name now states which feature set its
-    weights expect, and src/serving/predict refuses to load one that disagrees with config.
+    A run trained on one split can never be mistaken for, or overwrite, a run on another.
+    `cfg` is accepted for the callers that still pass their feature config; the split no
+    longer lives there.
     """
-    tag = f"{cfg['split_strategy']}_test{cfg['test_frac']}"
-    if 'val_strategy' in cfg:
-        tag += f"_{cfg['val_strategy']}_val{cfg['val_frac']}"
-    return tag + MATRIX_TAG
+    return split_tag(dataset)
+
+
+def seed_path(model_path, seed):
+    """`.../archformer_best.pth` -> `.../archformer_best_seed42.pth`: one ensemble member."""
+    stem, ext = os.path.splitext(model_path)
+    return f'{stem}_seed{seed}{ext}'
 
 
 def _make_run_dir(base, model_type, cfg, dataset=None):
-    """Directory a run writes into: {base}/{dataset}{target}/{model_type}/{run tag}.
+    """Directory a run writes into: {base}/{dataset}/{model_type}/{run tag}.
 
-    Defaults to the configured DATASET; an explicit `dataset` still wins — that is how the
-    joint models reach models/joint_dom_bge/.
-
-    TARGET_TAG is appended for the same reason MATRIX_TAG is in run_tag(): a run under a
-    different PJM_TARGET is a different model of a different series, and without the tag a
-    price run silently OVERWRITES the load weights of the same architecture. It must be
-    added here and not only in cfg.MODEL_ROOT, because this is the path the trainers
-    actually save to while the evaluator resolves cfg.MODEL_ROOT — the two disagreeing is
-    how the clobber goes unnoticed.
+    Defaults to the configured DATASET. Must agree with cfg.MODEL_ROOT, which the evaluator
+    and serving resolve.
     """
-    path = os.path.join(base, (dataset or DATASET) + TARGET_TAG, model_type, run_tag(cfg))
+    path = os.path.join(base, dataset or DATASET, model_type, run_tag(cfg, dataset))
     os.makedirs(path, exist_ok=True)
     return path
 

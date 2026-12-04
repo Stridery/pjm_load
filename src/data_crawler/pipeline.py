@@ -258,20 +258,20 @@ def run_pipeline(
     fetch_load(zone, met_years, pre_years, raw_dir)
 
     # Step 0b – Day-Ahead marginal value (transmission shadow prices) → raw/marginal_price/.
-    # Shares UPDATE_YEARS with everything else. Skipped entirely when the congestion block is
-    # off, so switching it off also stops paying for the download.
-    from src.config import CONGESTION_CONFIG
-    if CONGESTION_CONFIG['enabled']:
-        from src.data_crawler.pjm_marginal_value import fetch_marginal_value
-        have = {int(re.search(r'(\d{4})\.csv$', os.path.basename(p)).group(1))
-                for p in glob.glob(os.path.join(raw_dir, 'marginal_price',
-                                                'da_marginal_value_*.csv'))}
-        # A listed year is force-refreshed; an unlisted year that was never cached is still
-        # fetched, so the stitched table stays complete (same rule as every other source).
-        want = sorted(refresh_years | (full_range - have))
-        fetch_marginal_value(want, raw_dir)
+    # Shares UPDATE_YEARS with everything else. The load models' congestion block reads it.
+    from src.data_crawler.pjm_marginal_value import fetch_marginal_value
+    have = {int(re.search(r'(\d{4})\.csv$', os.path.basename(p)).group(1))
+            for p in glob.glob(os.path.join(raw_dir, 'marginal_price',
+                                            'da_marginal_value_*.csv'))}
+    # A listed year is force-refreshed; an unlisted year that was never cached is still
+    # fetched, so the stitched table stays complete (same rule as every other source).
+    want = sorted(refresh_years | (full_range - have))
+    fetch_marginal_value(want, raw_dir)
 
     # Step 0c – Zonal hourly LMP (Day-Ahead + Real-Time) → data/{zone}/raw/lmp.csv.
+    #
+    # STORED ONLY. Prices are kept for a separate price-forecasting pipeline; no load feature
+    # reads them, and they are not joined into the load frame.
     #
     # Three things make this step look unlike its neighbours, all of them forced by the feed:
     #
@@ -285,16 +285,14 @@ def run_pipeline(
     #    That is why the year set is derived from THAT file rather than from cached shards, and
     #    why clean_lmp merges rather than overwrites: a routine crawl fetches only UPDATE_YEARS
     #    and must not truncate the rest of the history.
-    from src.config import LMP_CONFIG
-    if LMP_CONFIG['enabled']:
-        from src.data_crawler.pjm_lmp import ZONE_LMP_NAME, build_lmp
-        have = set()
-        lmp_path = os.path.join(raw_dir, "lmp.csv")
-        if skip_existing and os.path.exists(lmp_path):
-            idx = pd.read_csv(lmp_path, usecols=[0]).iloc[:, 0]
-            have = set(pd.to_datetime(idx, utc=True, format='mixed').dt.year)
-        want = sorted(refresh_years | (full_range - have))
-        build_lmp(sorted(ZONE_LMP_NAME), want, data_root)
+    from src.data_crawler.pjm_lmp import ZONE_LMP_NAME, build_lmp
+    have = set()
+    lmp_path = os.path.join(raw_dir, "lmp.csv")
+    if skip_existing and os.path.exists(lmp_path):
+        idx = pd.read_csv(lmp_path, usecols=[0]).iloc[:, 0]
+        have = set(pd.to_datetime(idx, utc=True, format='mixed').dt.year)
+    want = sorted(refresh_years | (full_range - have))
+    build_lmp(sorted(ZONE_LMP_NAME), want, data_root)
 
     # Step 1 & 2 – Load and concat PJM CSVs
     logger.info("=== Step 1: Loading metered load from %s ===", metered_dir)
@@ -385,32 +383,7 @@ def run_pipeline(
         timezone=timezone,
     )
 
-    # Step 5 – Save joined CSV
-    # Real-Time LMP joins the hourly frame here, alongside the weather columns, because it is a
-    # LOOKBACK channel: realised during the operating day, so it can never describe the target
-    # day, only the 168 h behind the cutoff. Left join — the price table is not allowed to add
-    # or remove load hours, only to annotate them.
-    #
-    # Gaps are left as NaN and reported, never filled. A price has no "nothing happened" value
-    # the way a shadow price does (build_congestion_table can legitimately zero-fill an hour
-    # with no binding constraint); zero is a real and very unusual price, and forward-filling
-    # would invent a settled market that never cleared. The only gap this actually produces is
-    # the trailing tail of hours RT has not settled yet, which sits well past any training
-    # sample's lookback.
-    if LMP_CONFIG['enabled']:
-        from src.data_crawler.pjm_lmp import RT_CHANNELS, load_rt_channels
-        lmp_path = os.path.join(raw_dir, "lmp.csv")
-        if not os.path.exists(lmp_path):
-            raise FileNotFoundError(
-                f"{lmp_path} is missing — Step 0c should have written it. Re-run the crawler, "
-                f"or set PJM_LMP=0 to build without the price channels.")
-        rt = load_rt_channels(lmp_path)
-        merged = merged.join(rt, how="left")
-        gaps = {c: int(merged[c].isna().sum()) for c in RT_CHANNELS.values()}
-        logger.info("RT LMP joined: %d/%d hours present (%s)",
-                    len(merged) - max(gaps.values()), len(merged),
-                    ", ".join(f"{c}: {n} missing" for c, n in gaps.items()))
-
+    # Step 5 – Save joined CSV (load + weather; prices are not joined, see Step 0c)
     merged.to_csv(joined_path)
     logger.info(
         "=== Joined CSV saved → %s  (%d rows × %d cols) ===",
@@ -441,18 +414,14 @@ def run_pipeline(
     # index, joined by EPT date at matrix-build time. Kept out of the load/weather frame for
     # the same reason as the forecasts — it is RTO-wide, not a zone column, and folding it in
     # would change the cleaned CSV every existing model trained on.
-    if CONGESTION_CONFIG['enabled']:
-        from src.data_crawler.pjm_marginal_value import clean_marginal_value
-        clean_marginal_value(raw_dir, os.path.join(cleaned_dir, "congestion.csv"))
+    from src.data_crawler.pjm_marginal_value import clean_marginal_value
+    clean_marginal_value(raw_dir, os.path.join(cleaned_dir, "congestion.csv"))
 
-    # Step 6d – Day-Ahead LMP on its own per-day index, same treatment and same reason as the
-    # congestion table: it is read per DAY by a static block (the blind-spot day's prices),
-    # not per hour by the sequence, so folding it into the load frame would change the cleaned
-    # CSV that every existing model trained on.
-    if LMP_CONFIG['enabled']:
-        from src.data_crawler.pjm_lmp import write_da_table
-        write_da_table(os.path.join(raw_dir, "lmp.csv"),
-                       os.path.join(cleaned_dir, "lmp_da.csv"))
+    # Step 6d – Day-Ahead LMP on its own per-day index → cleaned/lmp_da.csv. Stored for the
+    # future price pipeline, like raw/lmp.csv; the load stack does not read it.
+    from src.data_crawler.pjm_lmp import write_da_table
+    write_da_table(os.path.join(raw_dir, "lmp.csv"),
+                   os.path.join(cleaned_dir, "lmp_da.csv"))
 
     # Step 7 – Write the training view: labelled rows only (metered present), Load kept.
     #

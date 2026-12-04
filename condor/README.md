@@ -72,9 +72,9 @@ model and blocks on them, for when one job's output is easier to read than 24.
     .venv/bin/pip install -r requirement.txt
     .venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu
 
-    # 1. Crawl on a LOGIN host, never in a job. Extending the CSV moves the test boundary
-    #    (tail 0.16), so it must happen once, before anything trains — and execute nodes may
-    #    have no route to the PJM and Open-Meteo APIs.
+    # 1. Crawl on a LOGIN host, never in a job. The split is dated (SPLIT_DATES), but a crawl
+    #    still rebuilds the matrices, so it must happen once, before anything trains — and
+    #    execute nodes may have no route to the PJM and Open-Meteo APIs.
     #
     #    BOTH SWITCHES ON, ALWAYS. The crawler is gated on them too
     #    (src/data_crawler/pipeline.py: steps 0b and 0c), so PJM_LMP=0 means no lmp_da.csv and

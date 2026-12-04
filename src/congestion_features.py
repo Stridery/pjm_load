@@ -133,8 +133,7 @@ def build_congestion_table(path):
     if not os.path.exists(path):
         raise FileNotFoundError(
             f"{path} is missing. Run the crawler (it fetches Day-Ahead marginal value and "
-            f"writes this file), or set PJM_CONGESTION=0 to build without the congestion "
-            f"block — the pre-congestion feature set is still fully reproducible.")
+            f"writes this file).")
     h = pd.read_csv(path, index_col=0, parse_dates=True).sort_index()
     if h.empty:
         return pd.DataFrame(columns=CONG_FEATURE_NAMES + ['_usable'])

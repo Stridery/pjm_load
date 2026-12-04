@@ -16,7 +16,7 @@ import lightgbm as lgb
 from tqdm import tqdm
 
 from src.models._eval_utils import EvalUtils
-from src.models._residual import assert_baseline_available, tree_baseline, print_metrics
+from src.models._residual import tree_baseline, print_metrics
 from src.models._utils import _make_run_dir, booster_matrix
 from src.config import TREE_FEATURE_CONFIG, LGBM_RESIDUAL_PARAMS
 
@@ -30,9 +30,6 @@ _INTERNAL_KEYS = ['baseline']
 
 def train(X_train, y_train, params=None, feature_cfg=None):
     print("\n--- Training LightGBM (residual target) ---")
-    # The baseline must be in the target's units and its channel must be in this arm's
-    # matrix. Fail here rather than 24 boosters later. See config.residual_baseline_reason.
-    assert_baseline_available(NAME)
     params = {**(params or LGBM_RESIDUAL_PARAMS)}
     feature_cfg = feature_cfg or TREE_FEATURE_CONFIG
     mode = params.get('baseline', 'hourly')
@@ -74,21 +71,16 @@ def predict(model_path, X):
     return residual + tree_baseline(X, mode, lookback)
 
 
-def evaluate(model_path, X_test, y_true_np, timestamps, result_dir,
+def evaluate(model_path, X_eval, y_true_np, timestamps, result_dir,
              X_train=None, y_true_train=None, timestamps_train=None):
     """Same signature as lightgbm.evaluate, plus the naive baseline's own score — without it
     there is no way to see whether the model is adding anything on top of the baseline."""
-    y_pred = predict(model_path, X_test)
-
     bundle = joblib.load(model_path)
     mode = bundle['baseline'] if isinstance(bundle, dict) else 'hourly'
-    base_test = tree_baseline(X_test, mode, TREE_FEATURE_CONFIG['lookback_hours'])
-    print(f"\n=== {NAME}: model vs the baseline it leans on (test) ===")
-    print_metrics('naive baseline alone', y_true_np, base_test)
-    print_metrics('residual + baseline', y_true_np, y_pred)
+    base_eval = tree_baseline(X_eval, mode, TREE_FEATURE_CONFIG['lookback_hours'])
+    print(f"\n=== {NAME}: model vs the baseline it leans on (val) ===")
+    print_metrics('naive baseline alone', y_true_np, base_eval, timestamps)
+    print_metrics('residual + baseline', y_true_np, predict(model_path, X_eval), timestamps)
 
-    train_df = None
-    if X_train is not None and y_true_train is not None:
-        y_pred_train = predict(model_path, X_train)
-        train_df = EvalUtils.build_detailed_df(NAME, y_true_train, y_pred_train, timestamps_train)
-    EvalUtils.evaluate_one(NAME, y_true_np, y_pred, timestamps, result_dir, train_df)
+    EvalUtils.evaluate_tree(NAME, predict, model_path, X_eval, y_true_np, timestamps, result_dir,
+                            X_train, y_true_train, timestamps_train)

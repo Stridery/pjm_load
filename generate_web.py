@@ -33,17 +33,10 @@ WEB_GLOB = 'web/*.csv'   # the committed serving store, one wide table per zone
 #           by a dashed line, so colour still reads as "which architecture".
 #   klass : the target mode — 'residual' (predict the deviation from a same-hour-last-week
 #           baseline, then add it back) vs 'base' (predict the load itself).
-#   family: the architecture bucket for the Family filter. Now 1:1 with the architecture; it
-#           used to be coarser, grouping each MoE head with its base encoder.
+#   family: the architecture bucket for the Family filter (1:1 with the architecture).
 #   label : display name; both modes share it because `klass` already separates them.
 #
-# WHAT CHANGED, AND WHY. The store used to hold eight residual models times two congestion
-# arms. That A/B is settled -- the congestion block wins on every model and every metric -- so
-# the daily job runs one arm and the freed slots went to the direct/residual pair instead,
-# which is the comparison still worth watching. The MoE heads went with it: hard calendar
-# routing lost to the plain model in all six offline comparisons, and the soft-gated version
-# does not beat a single head of matching width. GARCHFormer is here as `archformer_skip`
-# alone, the wiring that fuses the statics at the decoder. See src.config.SERVING_MODELS.
+# The six architectures of src.config.SERVING_MODELS, each as a direct/residual pair.
 #
 # Entity ids ARE the store's column stems: {model}_pred → {model}. The residual variant's
 # name already ends in _residual, so nothing has to be appended.
@@ -52,9 +45,8 @@ WEB_GLOB = 'web/*.csv'   # the committed serving store, one wide table per zone
 # model (solid) and the direct one (dashed). Residual gets the solid line because it wins on
 # every architecture in both zones -- it is what the page is recommending.
 #
-# `family` is kept even though it is now 1:1 with the architecture. It used to group the MoE
-# heads with their base encoder; those are gone, but the mechanism costs nothing and is what a
-# second variant of one architecture would need again.
+# `family` is 1:1 with the architecture; the mechanism is kept because a second variant of one
+# architecture would need it again.
 MODELS = {}
 for _hue, (_fam, _label) in enumerate([
     ('xgboost',         'XGBoost'),
@@ -62,12 +54,7 @@ for _hue, (_fam, _label) in enumerate([
     ('transformer',     'Transformer'),
     ('lstm',            'LSTM'),
     ('mstnn',           'MSTNN'),
-    ('archformer_skip', 'archformer_skip'),
-    # The 5-seed mean, carried beside its own single-seed member so the page shows what the
-    # extra weights bought rather than asserting it. Its own family bucket, not a third line
-    # style on skip's: dashed is already the direct/residual channel, and a reader should be
-    # able to switch the comparison off in one click.
-    ('archformer_skip_ens5', 'archformer_skip_ens5'),
+    ('archformer',      'ARCHFormer'),
 ]):
     # residual first in each pair: dict order is the default legend and table order, and it is
     # the better of the two everywhere.
@@ -77,11 +64,7 @@ for _hue, (_fam, _label) in enumerate([
 
 # The 6 Family-filter buckets, in reading order, with display labels.
 FAMILY_ORDER = [('xgboost', 'XGBoost'), ('lightgbm', 'LightGBM'), ('transformer', 'Transformer'),
-                ('lstm', 'LSTM'), ('mstnn', 'MSTNN'),
-                # The chips are a row of buttons, so the family labels are abbreviated where
-                # the legend and the table spell the model out in full.
-                ('archformer_skip', 'archformer'),
-                ('archformer_skip_ens5', 'archformer ens5')]
+                ('lstm', 'LSTM'), ('mstnn', 'MSTNN'), ('archformer', 'ARCHFormer')]
 
 # The dataviz reference palette, in its published slot order — that order IS the
 # colourblind-safety mechanism (worst adjacent CVD ΔE 24.2 light / 10.3 dark), not decoration.

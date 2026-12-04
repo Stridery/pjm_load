@@ -46,13 +46,10 @@ jobs:
 
       - name: Forecast + refresh site
         run: |
-          # Once per zone. The congestion A/B used to run two arms per zone; it is settled
-          # (_cong wins on every model) so the daily job runs that arm only, and src.serving.run
-          # refuses to start if MATRIX_TAG and SERVING_ARM disagree. Each process serves the
-          # twelve models in src.config.SERVING_MODELS -- six architectures, direct and residual
-          # -- and writes only its own columns. CPU-only inference throughout.
+          # Once per zone. Each process serves the models in src.config.SERVING_MODELS, direct
+          # and residual, and writes only its own columns. CPU-only inference throughout.
           for zone in dom bge; do
-            PJM_DATASET=$zone PJM_CONGESTION=1 PJM_LMP=0 python -m src.serving.run
+            PJM_DATASET=$zone python -m src.serving.run
           done
           python generate_web.py
 

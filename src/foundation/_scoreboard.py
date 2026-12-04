@@ -47,8 +47,8 @@ _PATTERNS = {
     'peak_MAPE':  re.compile(r'^Peak MAPE \(top 10% \w+ hours\):\s+([-\d.]+)\s*%', re.M),
     'wMAPE':      re.compile(r'^wMAPE:\s+([-\d.]+)\s*%', re.M),
     'peak_wMAPE': re.compile(r'^Peak wMAPE \(top 10% \w+ hours\):\s+([-\d.]+)\s*%', re.M),
-    'samples':    re.compile(r'^test samples:\s+(\d+)', re.M),
-    'days':       re.compile(r'^test samples:\s+\d+\s+\((\d+) days\)', re.M),
+    'samples':    re.compile(r'^val samples:\s+(\d+)', re.M),
+    'days':       re.compile(r'^val samples:\s+\d+\s+\((\d+) days\)', re.M),
 }
 
 # Date + percentage in one line, so they need two capture groups and their own pass.
@@ -84,56 +84,37 @@ _METRICS = [
 # 2.80:1 on white, under the 3:1 mark bar, which is why the legend is always drawn and the
 # same numbers are printed as a table and written to CSV.
 _C_POINT, _C_FOUNDATION = '#4C72B0', '#DD8452'
-# Two more for the GARCHFormer grid-search ensembles (scripts/grid_archformer_collect.py
-# --emit-eval): the hp wiring (every channel tokenised) and the skip wiring (statics fused at
-# the decoder). Green and purple from the same seaborn-deep family, so the four kinds stay
-# apart from each other at a glance; the legend names them.
-_C_GRID_HP, _C_GRID_SKIP = '#55A868', '#8172B2'
-# A fifth, for the GARCHFormer variants that are NOT grid-search ensembles -- the shipped
-# archformer / _hp / _skip and their residual and 5-seed-ensemble forms. Fourteen of the
-# sixteen GARCHFormer rows were landing in the generic point blue, so the one architecture the
-# project is actually investigating was the hardest to find on its own chart. Seaborn-deep red,
-# the remaining member of the family the other four come from.
+# A third for GARCHFormer, the architecture the project is investigating, so it is easy to find
+# on its own chart. Seaborn-deep red, from the same family as the other two.
 _C_ARCHFORMER = '#C44E52'
-_KIND_COLOR = {'point': _C_POINT, 'foundation': _C_FOUNDATION,
-               'archformer': _C_ARCHFORMER,
-               'grid_hp': _C_GRID_HP, 'grid_skip': _C_GRID_SKIP}
+# A fourth for GARCHFormer served as a seed ensemble (config.ARCHFORMER_SEEDS), so it is not
+# confused with a single-seed GARCHFormer run. Seaborn-deep purple, the colour the old
+# grid-search 5-seed ensembles used.
+_C_ARCHFORMER_ENS = '#8172B2'
+_KIND_COLOR = {'point': _C_POINT, 'foundation': _C_FOUNDATION, 'archformer': _C_ARCHFORMER,
+               'archformer_ens': _C_ARCHFORMER_ENS}
 _KIND_LABEL = {'point': 'trained point model', 'foundation': 'zero-shot foundation',
-               'archformer': 'GARCHFormer',
-               'grid_hp': 'GARCHFormer grid, hp wiring (5-seed ens)',
-               'grid_skip': 'GARCHFormer grid, skip wiring (5-seed ens)'}
+               'archformer': 'GARCHFormer (single seed)',
+               'archformer_ens': 'GARCHFormer (seed ensemble)'}
 _INK, _MUTED = '#222222', '#888888'
 
 
-# The run tag encodes the split AND the feature arm, and several models differ ONLY by arm --
-# four `transformer_residual` rows whose `model` and `name` columns are identical. Pulling the
-# arm out into its own column is what makes the table and the figure readable.
-_CTX_SUFFIX = re.compile(r'_ctx\d+.*$')          # foundation: _ctx168, _ctx144_met_da, ...
-_TEST_PREFIX = re.compile(r'^\w+_test[\d.]+')    # tail_test0.16
-_VAL_PREFIX = re.compile(r'^_\w+_val[\d.]+')     # _tail_val0.1
+def _n_members(model, run):
+    """How many seed members sit in this run's weight dir (0 = not an ensemble).
 
-ARM_LABEL = {'': 'base', '_cong': 'cong', '_lmp': 'lmp', '_cong_lmp': 'cong+lmp'}
-
-
-def arm_of(run):
-    """The feature-set tag inside a run directory name: '' | '_cong' | '_lmp' | '_cong_lmp'.
-
-    Strips the split description and any foundation context suffix, so the same function works
-    on `tail_test0.16_tail_val0.1_cong_lmp` (a sequence model), `tail_test0.16_cong` (a tree
-    model) and `tail_test0.16_cong_lmp_ctx168` (a foundation run).
+    Read off the weights on disk ({model}_best_seed{N}.pth, see models._utils.seed_path), not
+    off a marker in metrics.txt, so a run evaluated before the marker existed is classed right.
     """
-    s = _CTX_SUFFIX.sub('', run)
-    s = _TEST_PREFIX.sub('', s)
-    s = _VAL_PREFIX.sub('', s)
-    return s if s in ARM_LABEL else s          # unknown tags pass through rather than vanish
+    import src.config as cfg
+    return len(glob.glob(os.path.join(cfg.MODEL_ROOT, model, run, f'{model}_best_seed*.pth')))
 
 
-def arm_label(run):
-    return ARM_LABEL.get(arm_of(run), arm_of(run) or 'base')
-
-
-def collect(evaluation_root):
+def collect(evaluation_root, split=None):
     """Every *_metrics.txt under results/{zone}{tag}/evaluation/ as one DataFrame.
+
+    Only runs on the CURRENT split (config.split_tag(), or `split`) are kept: runs scored on a
+    different test window stay on disk but are not comparable, and ranking them side by side
+    would be wrong.
 
     The glob is deliberately exactly three levels deep -- {model}/{run}/{NAME}_metrics.txt.
     The MoE models also write per-expert metrics one level further down, under
@@ -141,11 +122,16 @@ def collect(evaluation_root):
     table rather than rows of their own. A `**` here would list a MoE model fourteen times and
     rank its easiest expert first.
     """
+    if split is None:
+        import src.config as cfg
+        split = cfg.split_tag()
     rows = []
     for path in sorted(glob.glob(os.path.join(evaluation_root, '*', '*', '*_metrics.txt'))):
         parts = path.split(os.sep)
+        if not parts[-2].startswith(split):
+            continue
         text = open(path).read()
-        row = {'model': parts[-3], 'arm': arm_label(parts[-2]), 'run': parts[-2],
+        row = {'model': parts[-3], 'run': parts[-2],
                'name': os.path.basename(path).replace('_metrics.txt', '')}
         for key, pat in _PATTERNS.items():
             m = pat.search(text)
@@ -159,15 +145,9 @@ def collect(evaluation_root):
         # Foundation runs append a block naming their adapter; point models do not.
         if '--- foundation run ---' in text:
             row['kind'] = 'foundation'
-        elif '--- grid search ---' in text:
-            # Grid-search ensembles say which wiring they are; colour them apart.
-            w = re.search(r'^wiring:\s*(\w+)', text, re.M)
-            row['kind'] = f"grid_{w.group(1)}" if w else 'point'
         elif row['model'].startswith('archformer'):
-            # By directory name, not by a marker in the file: the shipped GARCHFormer runs
-            # write an ordinary metrics.txt with nothing to distinguish them, and adding one
-            # would mean re-running every past evaluation to get the colour.
-            row['kind'] = 'archformer'
+            row['kind'] = ('archformer_ens' if _n_members(row['model'], row['run']) > 1
+                           else 'archformer')
         else:
             row['kind'] = 'point'
         rows.append(row)
@@ -226,10 +206,9 @@ def plot_metric(df, zone, key, label, polarity, path, unit='', target=''):
     # rather than one solid block.
     ax.barh(range(rows), v, height=0.74, color=colors, edgecolor='white', linewidth=0.4)
     ax.set_yticks(range(rows))
-    # The arm is part of the identity, not a detail: without it four rows read
-    # 'transformer_residual' and the chart cannot be used to pick one.
-    ax.set_yticklabels([f"{m} [{a}]" + (f"  ({n})" if k == 'foundation' else '')
-                        for m, a, n, k in zip(d['model'], d['arm'], d['name'], d['kind'])],
+    ax.set_yticklabels([m + (f"  ({n})" if k == 'foundation' else
+                             '  (ens)' if k == 'archformer_ens' else '')
+                        for m, n, k in zip(d['model'], d['name'], d['kind'])],
                        fontsize=7.5, color=_INK)
     ax.tick_params(axis='y', length=0)
     ax.tick_params(axis='x', labelsize=8, colors=_MUTED)
@@ -261,7 +240,7 @@ def plot_metric(df, zone, key, label, polarity, path, unit='', target=''):
                  fontsize=12, fontweight='bold', color=_INK)
     kinds = [k for k in _KIND_COLOR if k in set(d['kind'])]      # only the kinds present
     handles = [plt.Rectangle((0, 0), 1, 1, color=_KIND_COLOR[k]) for k in kinds]
-    ax.legend(handles, [_KIND_LABEL[k] for k in kinds], loc='lower right', fontsize=8,
+    ax.legend(handles, [_KIND_LABEL[k] for k in kinds], loc='best', fontsize=8,
               frameon=False)
     plt.tight_layout()
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -303,17 +282,22 @@ _SEG_FIGS = [
 ]
 
 
-def collect_segments(evaluation_root):
-    """Every *_segments.csv under results/{zone}/evaluation/ as one long DataFrame."""
+def collect_segments(evaluation_root, split=None):
+    """Every *_segments.csv under results/{zone}/evaluation/ on the current split, as one
+    long DataFrame (same split filter as collect)."""
+    if split is None:
+        import src.config as cfg
+        split = cfg.split_tag()
     rows = []
     for path in sorted(glob.glob(os.path.join(evaluation_root, '*', '*', '*_segments.csv'))):
         parts = path.split(os.sep)
+        if not parts[-2].startswith(split):
+            continue
         try:
             d = pd.read_csv(path)
         except Exception:
             continue
         d['model'] = parts[-3]
-        d['arm'] = arm_label(parts[-2])
         d['run'] = parts[-2]
         d['name'] = os.path.basename(path).replace('_segments.csv', '')
         rows.append(d)
@@ -325,8 +309,8 @@ def plot_segment(seg, zone, cut, segment, label, path, kinds=None):
     d = seg[(seg.cut == cut) & (seg.segment == segment)].dropna(subset=['MAPE'])
     if d.empty:
         return None
-    # One row per model: its best arm ON THIS SEGMENT. Ranking a segment by the arm that won
-    # overall would report a number the figure does not show.
+    # One row per model (a model with several runs on the split -- e.g. foundation context
+    # lengths -- shows its best on THIS segment).
     d = d.loc[d.groupby('model')['MAPE'].idxmin()].sort_values('MAPE', ascending=False)
     kinds = kinds or {}
     ks = [kinds.get(m, 'archformer' if m.startswith('archformer') else 'point')
@@ -336,21 +320,22 @@ def plot_segment(seg, zone, cut, segment, label, path, kinds=None):
     fig, ax = plt.subplots(figsize=(11, max(4.0, 0.30 * n + 1.6)))
     ax.barh(range(n), d['MAPE'], height=0.74, color=colors, edgecolor='white', linewidth=0.4)
     ax.set_yticks(range(n))
-    ax.set_yticklabels([f"{m} [{a}]" for m, a in zip(d['model'], d['arm'])], fontsize=7.5)
+    ax.set_yticklabels([m + ('  (ens)' if k == 'archformer_ens' else '')
+                        for m, k in zip(d['model'], ks)], fontsize=7.5)
     for i, v in enumerate(d['MAPE']):
         ax.text(v, i, f'  {v:.2f}', va='center', fontsize=7)
     ax.set_xlabel(label, fontsize=9)
     ax.set_xlim(0, d['MAPE'].max() * 1.18)
     ax.grid(axis='x', linestyle='--', alpha=0.5)
     npts = int(d['n'].iloc[0])
-    ax.set_title(f'{zone} — {label}   (n = {npts:,} hours, best arm per model)',
+    ax.set_title(f'{zone} — {label}   (n = {npts:,} hours)',
                  fontsize=11, fontweight='bold')
     # Legend only for the kinds actually drawn, so a load-band chart with no foundation row
     # does not advertise an absent colour.
     present = [k for k in _KIND_COLOR if k in set(ks)]
     if len(present) > 1:
         ax.legend([plt.Rectangle((0, 0), 1, 1, color=_KIND_COLOR[k]) for k in present],
-                  [_KIND_LABEL[k] for k in present], loc='lower right', fontsize=7.5)
+                  [_KIND_LABEL[k] for k in present], loc='best', fontsize=7.5)
     plt.tight_layout()
     os.makedirs(os.path.dirname(path), exist_ok=True)
     plt.savefig(path, dpi=200, bbox_inches='tight')
@@ -384,7 +369,7 @@ def write(evaluation_root, zone):
 
     # The printed table carries the same metrics as the figure, plus the two dates the figure
     # can only show as percentages. Columns absent for this target drop out on their own.
-    cols = (['model', 'arm']
+    cols = (['model']
             + [k for k, _, _ in _METRICS if k in df.columns and df[k].notna().any()]
             + ['worst_day', 'best_day', 'days', 'kind'])
     cols = [c for c in cols if c in df.columns]

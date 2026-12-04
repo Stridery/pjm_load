@@ -12,7 +12,7 @@ Interface match
 Nothing had to be reshaped. ARCHFormer3 already consumes (B, L, F) and emits
 (B, out_len), which is exactly this repo's 3-D tensor and 24-hour target:
 
-    X_3d      (N, 168, C)      C = 68 / 76 / 81 / 89 depending on the feature arm
+    X_3d      (N, 168, C)      C = 22 time-varying channels + 6 calendar + the static block
     forward   (B, 168, C) -> ((B, 24), (B, 24))       y_hat, sigma_sq
     y_3d      (N, 24)          standardized metered load
 
@@ -20,15 +20,15 @@ The wrapper's forward returns y_hat ALONE so that the shared trainer, the shared
 evaluator and ModelPredictor need no special-casing; sigma_sq is stashed and
 surfaced through `aux_loss`, the one hook added to _seq_trainer.
 
-The whole tensor goes in
-------------------------
-Unlike the other five nets, this model is NOT given the static-skip treatment:
-all C channels are fed to the PatchTokenizer, which is what the upstream design
-does. The 54 static features are therefore presented as 168 identical copies
-each, and the tokenizer's Linear(24*C -> 64) has to learn to collapse them. That
-is a known inefficiency, not a bug -- it is kept because the instruction was to
-run the author's architecture unmodified. A static-skip variant would need a
-second head to concatenate into and is left as a separate experiment.
+Static skip
+-----------
+Upstream tokenises every channel. On this tensor most channels are broadcast constants (the
+calendar, macro, thermal, forecast and congestion blocks) repeated 24 times inside each patch,
+so here only the n_seq_features time-varying channels go through the PatchTokenizer and the
+statics join at the DECODER OUTPUT, fused by Linear(d_model + S -> d_model) + ReLU before the
+inverse tokenizer (_SkipARCHFormer3). This is what was called `archformer_skip`; the author's
+all-channels version and the `archformer_hp` recipe variant have been removed. Hyperparameters:
+src/config.py ARCHFORMER_PARAMS (the grid's cell per zone and mode, the tuned recipe).
 
 Patch geometry
 --------------
@@ -36,6 +36,8 @@ patch_len = 24 divides the 168-hour lookback into 7 patches of one day each, so
 one token is one DAY (contrast src/models/transformer.py, where one token is one
 hour). L % patch_len == 0 is asserted by the tokenizer; 168 % 24 == 0 holds.
 """
+
+import os
 
 import numpy as np
 import torch
@@ -49,7 +51,8 @@ from src.models._garchformer.layers import (
     PatchTokenizer, PositionalEncoding, ARCHEncoder, MLPConnectionBlock,
     ARCHDecoder, InversePatchTokenizer, FinalProjectionHead,
 )
-from src.config import ARCHFORMER_FEATURE_CONFIG, ARCHFORMER_PARAMS
+from src.config import ARCHFORMER_FEATURE_CONFIG, ARCHFORMER_PARAMS, ARCHFORMER_SEEDS
+from src.models._utils import seed_path, _make_run_dir
 
 NAME = 'ARCHFORMER'
 MODEL_TYPE = 'archformer'
@@ -164,10 +167,9 @@ class ARCHFormerNet(nn.Module):
 
         self.lambda_cons = float(params.get('lambda_cons', 0.1))
 
-        # Static skip, OFF by default so the shipped configuration stays the author's.
-        # Setting n_seq_features turns it on: the time-varying channels go through the patch
-        # tokenizer and the broadcast constants join at the decoder output instead
-        # (_SkipARCHFormer3). Without it every channel is tokenised, as upstream does.
+        # Static skip: the n_seq_features time-varying channels go through the patch tokenizer
+        # and the broadcast constants join at the decoder output (_SkipARCHFormer3). Without
+        # n_seq_features (nothing static to split off) every channel is tokenised, as upstream.
         self.n_seq = int(params.get('n_seq_features') or num_features)
         self.n_static = num_features - self.n_seq
         if self.n_static > 0:
@@ -188,8 +190,7 @@ class ARCHFormerNet(nn.Module):
                 dropout=params['dropout'],
             )
         else:
-            # The author's model, every channel through the tokenizer. This is what
-            # `archformer` and `archformer_hp` run.
+            # The author's model, every channel through the tokenizer.
             self.net = ARCHFormer3(
                 seq_length_enc=lookback,
                 seq_length_dec=params.get('seq_length_dec', lookback),
@@ -241,46 +242,60 @@ class ARCHFormerNet(nn.Module):
 
 
 # ---------------------------------------------------------------------------
-# Variant factory
+# train / predict / evaluate
 # ---------------------------------------------------------------------------
-# Three versions of this architecture ship side by side, so they land in the scoreboard as
-# separate rows on one test set rather than as a claim about which is better:
-#
-#   archformer        the author's architecture exactly as published. 504,725 parameters on
-#                     the _cong arm, all C channels through the patch tokenizer.
-#   archformer_hp     the same code, smaller patches. patch_len 6 instead of 24, which cuts
-#                     the tokenizer's input from 24xC to 6xC and raises the token count from
-#                     7 to 28. A pure hyperparameter change -- no code path differs.
-#   archformer_skip   the static block routed past the tokenizer to the head, the way the
-#                     other six sequence models treat it. Only the wrapper differs; the
-#                     vendored files are byte-identical in all three.
-#
-# Why smaller at all: his configs carry 5-28 feature columns and this repo hands the model
-# 68-89, so Linear(24 x C -> 64) compresses 33:1 here against 6.8:1 on the config he wrote
-# for this very dataset -- and 72% of that input is a static value repeated once per hour
-# inside the patch. Both variants attack the same ratio from different sides. Measured on
-# _cong (C=76): 504,725 -> 330,962 (hp) and -> 337,541 (skip).
+
+def _drop_stale_single(model_type, filename, feature_cfg=None, dataset=None):
+    """Remove a single-seed `{filename}` an older run left in this run directory."""
+    p = os.path.join(_make_run_dir('models', model_type, feature_cfg, dataset), filename)
+    if os.path.exists(p):
+        os.remove(p)
+        print(f"Removed stale single-seed weights: {p}")
+
+
+def train_members(train_one, filename, seeds=ARCHFORMER_SEEDS):
+    """Train one ensemble member per seed: train_one(save_name, seed) for each.
+
+    Members are `{stem}_seed{N}.pth` (seed_path). A plain `{filename}` left by an older
+    single-seed run in the same directory is removed, so nothing stale sits beside them.
+    """
+    for i, s in enumerate(seeds, 1):
+        print(f"\n--- member seed {s} ({i}/{len(seeds)}) ---")
+        train_one(os.path.basename(seed_path(filename, s)), s)
+
+
+def predict_members(predict_one, model_path, X_np, params, seeds=ARCHFORMER_SEEDS):
+    """Mean of the members' scaled predictions. Averaging in the scaled space equals averaging
+    in MW: the y scaler is linear. Every member must be there -- a partial ensemble is a
+    different model, so a missing file raises rather than being skipped."""
+    paths = [seed_path(model_path, s) for s in seeds]
+    missing = [p for p in paths if not os.path.exists(p)]
+    if missing:
+        raise FileNotFoundError(f"ensemble member(s) missing: {missing}")
+    return np.mean([predict_one(p, X_np, params) for p in paths], axis=0)
 
 
 def make_variant(*, name, model_type, filename, params_default):
-    """(train, predict, evaluate) for one ARCHFormer variant.
+    """(train, predict, evaluate) for ARCHFormer under one parameter dict and run directory.
 
-    Everything except the parameter dict and the directory name is shared, so a variant
-    cannot drift from the others in anything but the setting under test.
-    """
+    The model is the config.ARCHFORMER_SEEDS ensemble: train fits one net per seed, predict
+    averages them. `model_path` everywhere names the canonical `{model}_best.pth`; the members
+    are found beside it (seed_path)."""
 
-    def train(X_3d, y_3d, mask_3d, params=None, feature_cfg=None, dataset=None):
-        print(f"\n--- Training {name} ---")
-        train_sequence(
-            ARCHFormerNet, model_type, filename,
-            X_3d, y_3d, mask_3d,
-            params or params_default,
-            feature_cfg or ARCHFORMER_FEATURE_CONFIG,
-            dataset,
-        )
+    def train(X_3d, y_3d, mask_3d, timestamps_3d, params=None, feature_cfg=None, dataset=None):
+        print(f"\n--- Training {name} ({len(ARCHFORMER_SEEDS)}-seed ensemble) ---")
+        train_members(
+            lambda save_name, s: train_sequence(
+                ARCHFormerNet, model_type, save_name,
+                X_3d, y_3d, mask_3d, timestamps_3d,
+                params or params_default,
+                feature_cfg or ARCHFORMER_FEATURE_CONFIG,
+                dataset, seed=s),
+            filename)
+        _drop_stale_single(model_type, filename, feature_cfg, dataset)
 
-    def predict(model_path, X_np, params=None):
-        """Load a saved model and return scaled predictions (N, out_dim)."""
+    def _predict_one(model_path, X_np, params):
+        """Load one member and return its scaled predictions (N, out_dim)."""
         device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
         model = ARCHFormerNet(X_np.shape[2], params or params_default).to(device)
         model.load_state_dict(torch.load(model_path, map_location=device, weights_only=True))
@@ -294,24 +309,16 @@ def make_variant(*, name, model_type, filename, params_default):
                 out.append(model(xb).cpu().numpy())
         return np.concatenate(out, axis=0)
 
-    def evaluate(model_path, X_test, y_true_mw, y_scaler, timestamps, result_dir,
+    def predict(model_path, X_np, params=None):
+        """Scaled predictions (N, out_dim) of the seed ensemble named by `model_path`."""
+        return predict_members(_predict_one, model_path, X_np, params or params_default)
+
+    def evaluate(model_path, X_eval, y_true_mw, y_scaler, timestamps, result_dir,
                  params=None, X_train=None, y_true_train_mw=None, timestamps_train=None):
         """Predict, inverse-transform, then run the full evaluation suite."""
-        params = params or params_default
-        y_pred_scaled = predict(model_path, X_test, params)
-        N, P = y_pred_scaled.shape
-        y_pred_mw = y_scaler.inverse_transform(
-            y_pred_scaled.flatten().reshape(-1, 1)).reshape(N, P)
-
-        train_df = None
-        if X_train is not None and y_true_train_mw is not None:
-            y_ptr = predict(model_path, X_train, params)
-            N2, P2 = y_ptr.shape
-            y_pred_train_mw = y_scaler.inverse_transform(
-                y_ptr.flatten().reshape(-1, 1)).reshape(N2, P2)
-            train_df = EvalUtils.build_detailed_df(name, y_true_train_mw, y_pred_train_mw,
-                                                   timestamps_train)
-        EvalUtils.evaluate_one(name, y_true_mw, y_pred_mw, timestamps, result_dir, train_df)
+        EvalUtils.evaluate_seq(name, predict, model_path, X_eval, y_true_mw, y_scaler, timestamps,
+                               result_dir, params or params_default,
+                               X_train, y_true_train_mw, timestamps_train)
 
     return train, predict, evaluate
 

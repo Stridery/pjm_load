@@ -14,28 +14,24 @@ BUNDLE="serving_bundle.tar.gz"
 
 # Everything the serving predict path loads, and nothing else (no raw data — serving fetches
 # that fresh; no training matrices — only the scalers are needed).
-# Only what the daily job loads: the SERVING_ARM run directory of each SERVING_MODELS entry,
-# direct and residual, plus that arm's scalers. models/ also holds the other three feature
-# arms, the MoE heads and the superseded GARCHFormer variants -- shipping those would multiply
-# the download for weights src.serving.run will never open.
-ARM_TAG="_cong"
-RUN_SEQ="tail_test0.16_tail_val0.1${ARM_TAG}"      # sequence models carry a validation tag
-RUN_TREE="tail_test0.16${ARM_TAG}"                 # tree models do not
-MODELS="xgboost lightgbm transformer lstm mstnn archformer_skip"
-# The run dirs are copied whole, so the per-seed files an ensemble needs ride along
-# with the single weight -- nothing extra to enumerate here.
+# Only what the daily job loads: the current split's run directory of each SERVING_MODELS
+# entry, direct and residual, plus the scalers and trend file. models/ may also hold the MoE
+# heads and superseded variants -- shipping those would multiply the download for weights
+# src.serving.run will never open.
+MODELS="xgboost lightgbm transformer lstm mstnn archformer"
 
 PATHS=()
 for z in dom bge; do
+    # The run dir is named by the zone's split dates (src/config.py SPLIT_DATES), and the dates
+    # differ per zone, so ask config rather than spelling the name out here.
+    RUN="$(PJM_DATASET=$z python -c 'import src.config as c; print(c.split_tag())')"
     for m in $MODELS; do
         for name in "$m" "${m}_residual"; do
-            for run in "$RUN_SEQ" "$RUN_TREE"; do
-                d="models/$z/$name/$run"
-                [ -d "$d" ] && PATHS+=("$d")
-            done
+            d="models/$z/$name/$RUN"
+            [ -d "$d" ] && PATHS+=("$d")
         done
     done
-    PATHS+=(data/$z/matrix/*lb168_h0${ARM_TAG}.pkl)
+    PATHS+=(data/$z/matrix/*lb168_h0.pkl)
 done
 [ ${#PATHS[@]} -eq 0 ] && { echo "Nothing to bundle — train first."; exit 1; }
 echo "Bundling ${#PATHS[@]} paths"

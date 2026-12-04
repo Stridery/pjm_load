@@ -6,7 +6,7 @@ TimesFM 3.0 forecasts the METERED series directly, so the context is metered loa
 metered is published a day later than everything else. Measured on both zones, unverified
 metered trails preliminary by exactly 24 h. With the repo's cutoff at (D-1) 00:00:
 
-    preliminary / weather / price   available through (D-2) 23:00
+    preliminary / weather           available through (D-2) 23:00
     metered                         available through (D-3) 23:00
 
 TimesFM's past_only covariates are right-aligned to the CONTEXT window (the forecaster slices
@@ -38,7 +38,7 @@ temperatures, and the ridge probe that attributed 80.8% of the daily residual to
 weather" was measuring temperature and nothing else.
 
   past_future   Temp_F (observed to D-2, forecast for D-1 and D) + 8 calendar channels
-  past_only     preliminary load, the three RT price channels, and the other ten weather
+  past_only     preliminary load and the other ten weather
                 variables as OBSERVATIONS — all confined to the context window, because none
                 of them exists for D-1 or D at forecast time.
 
@@ -52,7 +52,6 @@ import pandas as pd
 
 from src.config import WEATHER_COLS
 from src.forecast_features import forecast_issue_date
-from src.lmp_features import signed_log
 
 CONTEXT_HOURS = 144      # 6 days: the point models' 7-day window minus metered's day of lag
 HORIZON_STEPS = 73       # (D-3) 23:00 -> (D) 23:00, plus one for a fall-back day's 25th hour
@@ -61,31 +60,20 @@ HORIZON_STEPS = 73       # (D-3) 23:00 -> (D) 23:00, plus one for a fall-back da
 # can span the horizon.
 FUTURE_WEATHER = 'Temp_F'
 
-# past_only: observations that stop at the context end. The price channels are switched by
-# PJM_LMP, exactly like the point models' price block, so the run tag already distinguishes
-# the two arms and an A/B is two runs.
-# The load channel follows PJM_TARGET: for both load and rt_price that is preliminary load.
-# A target whose context series IS its load channel would have it removed again by the
-# `exclude` argument, leaving one load series rather than two copies of it.
+# past_only: observations that stop at the context end -- preliminary load, then the weather
+# variables the forecast archive cannot carry into the horizon. A context series that IS the
+# load channel is removed again by the `exclude` argument, leaving one load series, not two.
 def _past_only_load():
     from src.config import SERIES_COL
     return [SERIES_COL]
-PAST_ONLY_PRICE = ['LMP_RT_Total', 'LMP_RT_Energy', 'LMP_RT_Cong']
-# Prices are signed-log'd for the same reason the lookback channels are (median 36, max 4392,
-# 22% of congestion hours negative); load is left in MW, which the model normalises itself.
-PAST_ONLY_LOG = set(PAST_ONLY_PRICE)
 
 
-def past_only_columns(include_prices, exclude=()):
-    """Observed channels for the context window: load, optionally prices, then the weather
-    variables the forecast archive cannot carry into the horizon.
-
-    `exclude` drops whichever column is already the CONTEXT series. With a price target the
-    context is LMP_RT_Total, and leaving it here too would hand the model the same series twice
-    -- harmless arithmetically, but it misreports the channel count and wastes a covariate slot.
-    """
+def past_only_columns(exclude=()):
+    """Observed channels for the context window: load, then the weather variables the
+    forecast archive cannot carry into the horizon. `exclude` drops whichever column is
+    already the CONTEXT series."""
     obs_weather = [c for c in WEATHER_COLS if c != FUTURE_WEATHER]
-    cols = _past_only_load() + (PAST_ONLY_PRICE if include_prices else []) + obs_weather
+    cols = _past_only_load() + obs_weather
     return [c for c in cols if c not in set(exclude)]
 
 CALENDAR_CHANNELS = ['hour_sin', 'hour_cos', 'dow_sin', 'dow_cos',
@@ -127,7 +115,7 @@ def load_forecast_hourly(path):
 
 
 def build(frame, ept_dates, ept_hours, cutoff_pos, target_days, fc_hourly,
-          include_prices=True, context_hours=CONTEXT_HOURS, horizon=HORIZON_STEPS,
+          context_hours=CONTEXT_HOURS, horizon=HORIZON_STEPS,
           exclude=()):
     """(past_only, past_future) for a batch of samples, or (None, None) rows where unusable.
 
@@ -136,16 +124,11 @@ def build(frame, ept_dates, ept_hours, cutoff_pos, target_days, fc_hourly,
     models — the caller drops it rather than filling anything in.
     """
     temp = frame[FUTURE_WEATHER].to_numpy(dtype='float32')               # (T,)
-    po_cols = past_only_columns(include_prices, exclude)
+    po_cols = past_only_columns(exclude)
     missing = [c for c in po_cols if c not in frame.columns]
     if missing:
-        raise KeyError(f"The cleaned frame has no {missing}. Re-run the crawler with PJM_LMP=1, "
-                       f"or run this adapter with prices off.")
-    po_raw = np.stack([
-        signed_log(frame[c].to_numpy(dtype='float32')) if c in PAST_ONLY_LOG
-        else frame[c].to_numpy(dtype='float32')
-        for c in po_cols
-    ])                                                                   # (n_past_only, T)
+        raise KeyError(f"The cleaned frame has no {missing}.")
+    po_raw = np.stack([frame[c].to_numpy(dtype='float32') for c in po_cols])   # (n_past_only, T)
     ept = pd.DatetimeIndex(pd.to_datetime(frame['Datetime_EPT']))
 
     past_only, past_future = [], []
@@ -192,6 +175,6 @@ def build(frame, ept_dates, ept_hours, cutoff_pos, target_days, fc_hourly,
     return past_only, past_future
 
 
-def channel_names(include_prices=True, exclude=()):
-    return {'past_only': past_only_columns(include_prices, exclude),
+def channel_names(exclude=()):
+    return {'past_only': past_only_columns(exclude),
             'past_future': [FUTURE_WEATHER] + CALENDAR_CHANNELS}

@@ -124,8 +124,10 @@ depends on the static block's width carries — matrices, the three scalers, and
 dirs:
 
     data/dom/matrix/X_opt_lb168_h0.csv                    data/dom/matrix/X_opt_lb168_h0_cong.csv
-    models/dom/xgboost/tail_test0.16/                     models/dom/xgboost/tail_test0.16_cong/
-    results/dom/evaluation/xgboost/tail_test0.16/         .../tail_test0.16_cong/
+    models/dom/xgboost/{split}/                           models/dom/xgboost/{split}_cong/
+    results/dom/evaluation/xgboost/{split}/               .../{split}_cong/
+
+where `{split}` names the split dates, e.g. `val20250526_test20260526-20260825` (see below).
 
 So the two arms coexist instead of overwriting each other, and an A/B is just two runs.
 `src/serving/predict` selects run dirs by tag, so it loads the weights matching the current
@@ -137,13 +139,18 @@ hand: the builders cache on filename alone, so a matrix left from the previous d
 would be silently reused. `scripts/run_crawler.py` does that wipe as its last step, so a crawl covers
 it; a bare edit-then-train does not.
 
-### Comparing across time
+### The split: fixed dates, per zone
 
-`run_pipeline` wipes `data/{zone}/matrix*` after every crawl, and a crawl also extends the
-cleaned CSV — which moves the tail-0.16 test boundary. Metrics written under different cleaned
-CSVs are not comparable, so an A/B must run both arms against the SAME crawl (`PJM_CRAWL=0` on the
-second one, or no crawl at all). The durable record is the
-`results/{zone}/evaluation/**/**_metrics.txt` files themselves.
+Every model splits on `SPLIT_DATES` in `src/config.py` — `val_start`, `test_start`, `test_end`
+per zone — with a 14-day embargo (`EMBARGO_DAYS`) cut from the end of train and of val. Val is
+one year, test the last three months of each zone's record; trees, which have no early stopping,
+train on train + val. Scalers are fitted on everything before `test_start`.
+
+Because the split is dated, a crawl that extends the cleaned CSV no longer moves it. Moving the
+dates does change the scaler fit, so wipe `data/{zone}/matrix*` and retrain after editing them.
+The run-dir name carries the dates, so runs on different splits never overwrite each other, and
+the scoreboard (`src/foundation/_scoreboard`) only ranks runs on the current split. The durable
+record is the `results/{zone}/evaluation/**/**_metrics.txt` files themselves.
 
 
 ## Probabilistic baselines
@@ -152,7 +159,7 @@ Three reproductions, each isolated from the point-model stack: one input
 (`data/{zone}/cleaned/cleaned_pjm_load_weather.csv`), results under `results/{zone}/{name}/`,
 no matrix cache, no scalers, and deliberately not registered in `src/models` (see
 `src/quantile/__init__`). Both are scored by the same functions in `src/quantile/qeval.py` on
-the same tail-0.16 test period, so their tables are comparable.
+the same test window (`SPLIT_DATES`), so their tables are comparable.
 
 | baseline | paper | entry | tuning |
 |---|---|---|---|
@@ -205,8 +212,8 @@ The RESULTS are not separate — comparing them is the point. They land in the s
 16 point models, with direct and residual as separate model names exactly like
 `xgboost` / `xgboost_residual`, and the context length in the run tag:
 
-    results/{zone}/evaluation/timesfm/tail_test0.16_cong_ctx512/
-    results/{zone}/evaluation/timesfm_residual/tail_test0.16_cong_ctx512/
+    results/{zone}/evaluation/timesfm/{split}_cong_ctx512/
+    results/{zone}/evaluation/timesfm_residual/{split}_cong_ctx512/
     results/{zone}/evaluation/_scoreboard.{csv,png}      # every model in one table
 
 `_scoreboard` is a scan of every `*_metrics.txt` under `evaluation/`, so the point models need
