@@ -19,5 +19,4 @@ train, predict, evaluate = make_residual_model(
     params_default=LSTM_RESIDUAL_PARAMS,
     model_cls=LSTMModel,
     base_predict=_net_predict,
-    is_moe=False,
 )

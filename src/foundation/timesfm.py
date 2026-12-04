@@ -12,7 +12,7 @@ What this model is handed
     context               metered load, 144 h, days D-8..D-3
     horizon               72 steps; the target day is steps 49-72
     past_future (216)     forecast temperature + 8 calendar channels
-    past_only   (144)     preliminary load, the RT price channels (PJM_LMP), and the ten
+    past_only   (144)     preliminary load and the ten
                           weather variables the forecast archive cannot carry forward
 
 The six-day window and the 72-step horizon both come from metered being published a day later

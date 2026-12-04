@@ -9,8 +9,8 @@ import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import TensorDataset, DataLoader
 
-from src.feature_engine import _split_indices, apply_embargo
-from src.config import EMBARGO_DAYS, TRAIN_SEED
+from src.feature_engine import split_by_date, describe_split
+from src.config import TRAIN_SEED
 from src.models._utils import _make_run_dir
 
 
@@ -37,33 +37,24 @@ def _loss_tag(params):
 
 
 def train_sequence(model_cls, model_type_name, save_name,
-                   X_3d, y_3d, mask_3d, params, feature_cfg, dataset=None):
+                   X_3d, y_3d, mask_3d, timestamps_3d, params, feature_cfg, dataset=None,
+                   seed=None):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"\nGPU Acceleration: {device}")
 
-    # Seeds initialisation AND batch order, which is the whole of the run-to-run spread --
-    # checkpoint policy accounts for none of it (sd 0.115 / 0.145 / 0.098 across three
-    # policies, no ordering). None leaves torch's own entropy alone, which is what every
-    # weight file written before this existed used.
-    if TRAIN_SEED is not None:
-        torch.manual_seed(TRAIN_SEED)
-        np.random.seed(TRAIN_SEED)
-        random.seed(TRAIN_SEED)
-        print(f"Seed: {TRAIN_SEED}")
+    # Seeds initialisation AND batch order, so a training run is reproducible. config.TRAIN_SEED
+    # unless the caller trains an ensemble member (ARCHFormer, config.ARCHFORMER_SEEDS).
+    seed = TRAIN_SEED if seed is None else int(seed)
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    random.seed(seed)
+    print(f"Seed: {seed}")
 
     model_dir = _make_run_dir('models', model_type_name, feature_cfg, dataset)
 
-    random_state = feature_cfg['random_state']
-    strategy     = feature_cfg['split_strategy']
-    test_frac    = feature_cfg['test_frac']
-    val_strategy = feature_cfg['val_strategy']
-    val_frac     = feature_cfg['val_frac']
-
-    train_pool_idx, test_idx = _split_indices(len(X_3d), strategy, test_frac, random_state)
-    rel_train_idx, rel_val_idx = _split_indices(len(train_pool_idx), val_strategy, val_frac, random_state)
-    train_idx = train_pool_idx[rel_train_idx]
-    val_idx   = train_pool_idx[rel_val_idx]
-    train_idx, val_idx = apply_embargo(train_idx, val_idx, EMBARGO_DAYS)   # 2-week gap at split boundaries
+    # Date split from config.SPLIT_DATES, with the EMBARGO_DAYS gaps at both boundaries.
+    train_idx, val_idx, test_idx = split_by_date(timestamps_3d, dataset)
+    describe_split(timestamps_3d, train_idx, val_idx, test_idx)
 
     train_mask = mask_3d[train_idx]
     X_tr_np = X_3d[train_idx][train_mask]
@@ -85,12 +76,6 @@ def train_sequence(model_cls, model_type_name, save_name,
     optimizer = optim.AdamW(model.parameters(), lr=params['learning_rate'], weight_decay=params['weight_decay'])
     scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=10)
 
-    # A seeded run writes its own file so the five members of an ensemble coexist with the
-    # unseeded single-seed weight instead of overwriting it and each other. serving's
-    # _weights_for globs them back together; see src.config.SERVING_ENSEMBLES.
-    if TRAIN_SEED is not None:
-        stem, ext = os.path.splitext(save_name)
-        save_name = f'{stem}_seed{TRAIN_SEED}{ext}'
     save_path           = os.path.join(model_dir, save_name)
     best_val_loss       = float('inf')
     epochs_no_improve   = 0

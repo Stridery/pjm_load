@@ -21,12 +21,8 @@ MATRIX_DIR = f"data/{DATASET}/matrix/"
 RESULT_ROOT = f"results/{DATASET}"
 LOOKBACK = 168
 HORIZON = 0
-# Same rule as config.MATRIX_TAG, spelled out from the env var so this script keeps working
-# without importing the training stack (the paths above do the same). Hardcoding the tag here
-# would silently point the script at the wrong matrix the moment the flag was flipped.
-MATRIX_TAG = "_cong" if int(os.environ.get("PJM_CONGESTION", 1)) else ""
-X_OPT_PATH = os.path.join(MATRIX_DIR, f"X_opt_lb{LOOKBACK}_h{HORIZON}{MATRIX_TAG}.csv")
-Y_OPT_PATH = os.path.join(MATRIX_DIR, f"y_opt_lb{LOOKBACK}_h{HORIZON}{MATRIX_TAG}.csv")
+X_OPT_PATH = os.path.join(MATRIX_DIR, f"X_opt_lb{LOOKBACK}_h{HORIZON}.csv")
+Y_OPT_PATH = os.path.join(MATRIX_DIR, f"y_opt_lb{LOOKBACK}_h{HORIZON}.csv")
 
 
 def _load_opt():
@@ -169,10 +165,11 @@ def task2_feature_overview_by_hour(X, y, hours=(0, 3, 9, 12, 15, 20)):
 #   the top-10% most positive and most negative signed errors. Terminal only.
 #   signed_error = pred - true  (positive = over-prediction, negative = under).
 # ---------------------------------------------------------------------------
-# KEEP IN SYNC with the transformer run tag (split fracs). This is just Task 3's default
-# input; point --err-csv elsewhere to analyse another run.
+# The transformer's current run (config.SPLIT_DATES + feature arm). This is just Task 3's
+# default input; point --err-csv elsewhere to analyse another run.
+from src.models._utils import run_tag as _run_tag
 ERR_CSV = (f"{RESULT_ROOT}/evaluation/transformer/"
-           f"tail_test0.16_tail_val0.1/TRANSFORMER_detailed_errors.csv")
+           f"{_run_tag()}/TRANSFORMER_detailed_errors.csv")
 
 
 def task3_error_hours(csv_path=ERR_CSV, frac=0.10):

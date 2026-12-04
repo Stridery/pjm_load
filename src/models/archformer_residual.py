@@ -14,7 +14,7 @@ whatever space the target lives), and sigma stays positive by construction.
 
 from src.models._residual import make_residual_model
 from src.models.archformer import ARCHFormerNet, predict as _net_predict
-from src.config import ARCHFORMER_FEATURE_CONFIG, ARCHFORMER_RESIDUAL_PARAMS
+from src.config import ARCHFORMER_FEATURE_CONFIG, ARCHFORMER_RESIDUAL_PARAMS, ARCHFORMER_SEEDS
 
 train, predict, evaluate = make_residual_model(
     name='ARCHFORMER_RESIDUAL',
@@ -23,6 +23,6 @@ train, predict, evaluate = make_residual_model(
     feature_cfg=ARCHFORMER_FEATURE_CONFIG,
     params_default=ARCHFORMER_RESIDUAL_PARAMS,
     model_cls=ARCHFormerNet,
-    base_predict=_net_predict,
-    is_moe=False,
+    base_predict=_net_predict,          # averages the seed members
+    seeds=ARCHFORMER_SEEDS,
 )

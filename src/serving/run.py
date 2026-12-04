@@ -28,19 +28,11 @@ HORIZON_DAYS = 2      # forecast reaches this many days past the last complete d
 # 0.11 -- at eight days the order on the page was mostly noise. Ninety brings that sd to about
 # 0.17.
 #
-# THE CEILING. Scoring is only honest on days the models never fitted. Test-set days qualify:
-# they were held out, and the offline scoreboard scores exactly them. Validation days do not
-# (early stopping and checkpoint selection used them) and training days certainly do not. The
-# window is measured back from TODAY while the splits sit at fixed dates, so the margin grows
-# on its own: as of 2026-10-21 the validation blocks end 384 days back on dom and 405 on bge.
-# MAX_WINDOW_DAYS is well inside that and asserted below, so raising WINDOW_DAYS past the
-# point where it would start scoring fitted days fails loudly instead of quietly flattering
-# every model.
-WINDOW_DAYS     = 90
-MAX_WINDOW_DAYS = 300
-assert WINDOW_DAYS <= MAX_WINDOW_DAYS, (
-    f"WINDOW_DAYS={WINDOW_DAYS} would reach toward the validation block; re-check the split "
-    f"dates before raising MAX_WINDOW_DAYS.")
+# THE CEILING. Scoring is only honest on days the models never touched: not train (fitted),
+# not val (early stopping, model selection and every offline metric). So the window must start
+# on or after the zone's test_start (config.SPLIT_DATES); run_zone checks this on every run and
+# refuses rather than quietly scoring days the models were selected on.
+WINDOW_DAYS = 90
 
 # Retained in the store. Larger than WINDOW_DAYS on purpose: the window is re-forecast every
 # run, and everything older than it is kept as it was, so the scored history grows by a day a
@@ -106,23 +98,14 @@ def _day_hours(df, target_day):
 def _serving_models(cfg):
     """The configured list, direct and residual, restricted to what actually has weights.
 
-    An explicit whitelist rather than a suffix rule: models/ still holds every arm and every
-    variant ever trained, and a rule would quietly put all of it on the page. Missing weights
-    are reported and skipped rather than raised -- one untrained model should cost one line on
-    the chart, not the whole daily run.
+    Missing weights are reported and skipped rather than raised -- one untrained model should
+    cost one line on the chart, not the whole daily run.
     """
-    from src.serving.predict import _seed_weights
     have = set(available_models())
     want, missing = [], []
     for m in cfg.SERVING_MODELS:
         for name in (m, f'{m}_residual'):
             (want if name in have else missing).append(name)
-        k = cfg.SERVING_ENSEMBLES.get(m)
-        if not k:
-            continue
-        # The ensemble needs K per-seed files of its own; the single weight does not cover it.
-        for name, base in ((f'{m}_ens{k}', m), (f'{m}_ens{k}_residual', f'{m}_residual')):
-            (want if len(_seed_weights(cfg.MODEL_ROOT, base)) >= k else missing).append(name)
     if missing:
         print(f"  no weights, skipped: {', '.join(missing)}")
     return want
@@ -130,16 +113,16 @@ def _serving_models(cfg):
 
 def run_zone(zone, keep_days=KEEP_DAYS):
     import src.config as cfg
-    if cfg.MATRIX_TAG != cfg.SERVING_ARM:
-        raise SystemExit(f"MATRIX_TAG is {cfg.MATRIX_TAG!r} but SERVING_ARM is "
-                         f"{cfg.SERVING_ARM!r}. The daily job runs one arm; set "
-                         f"PJM_CONGESTION/PJM_LMP to match, or change SERVING_ARM.")
     frame, metered = fetch_recent(zone, days=FETCH_DAYS)   # metered = best-available (incl. unverified), for scoring
     models = _serving_models(cfg)
     if not models:
-        raise SystemExit(f"No serving weights under models/{zone}/ for arm "
-                         f"{cfg.MATRIX_TAG!r}. Train them first.")
-    print(f"  arm {cfg.MATRIX_TAG!r}: {len(models)} model(s) — "
+        raise SystemExit(f"No serving weights under models/{zone}/ for split "
+                         f"{cfg.split_tag()!r}. Train them first.")
+    # Read the trend up front: inside the per-day loop below a missing trend file would be
+    # caught as one model's failure per day, not stop the run.
+    from src import trend
+    trend.load_params()
+    print(f"  {len(models)} model(s) — "
           f"{sum(1 for m in models if m.endswith('_residual'))} residual, "
           f"{sum(1 for m in models if not m.endswith('_residual'))} direct")
 
@@ -151,6 +134,11 @@ def run_zone(zone, keep_days=KEEP_DAYS):
     frame = _extend_future(frame, future, CRAWLER_CONFIG['timezone'])
 
     targets = [d for d in complete[-WINDOW_DAYS:]] + future
+    test_start = pd.Timestamp(cfg.split_dates()['test_start']).date()
+    if targets[0] < test_start:
+        raise SystemExit(f"{zone}: the scored window starts {targets[0]}, before test_start "
+                         f"{test_start} -- it would score val days the models were selected on. "
+                         f"Lower WINDOW_DAYS or move SPLIT_DATES.")
 
     rows = []
     for d in targets:
@@ -181,11 +169,10 @@ def run_zone(zone, keep_days=KEEP_DAYS):
 
 
 def main(keep_days=KEEP_DAYS):
-    # One zone AND one arm per process: config (MATRIX_DIR / MODEL_ROOT / FORECAST_PATH /
-    # MATRIX_TAG) is fixed from PJM_DATASET and PJM_CONGESTION at import, so the workflow
-    # invokes this once per (zone, arm) with both set.
+    # One zone per process: config (MATRIX_DIR / MODEL_ROOT / FORECAST_PATH) is fixed from
+    # PJM_DATASET at import, so the workflow invokes this once per zone.
     import src.config as cfg
-    print(f"\n=== serving run: {cfg.DATASET} | congestion={cfg.CONGESTION_CONFIG['enabled']} ===")
+    print(f"\n=== serving run: {cfg.DATASET} ===")
     run_zone(cfg.DATASET, keep_days=keep_days)
 
 

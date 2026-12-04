@@ -19,5 +19,4 @@ train, predict, evaluate = make_residual_model(
     params_default=TRANSFORMER_RESIDUAL_PARAMS,
     model_cls=TimeSeriesTransformer3D,
     base_predict=_net_predict,
-    is_moe=False,
 )

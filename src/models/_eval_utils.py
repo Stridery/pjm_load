@@ -4,8 +4,9 @@ import pandas as pd
 import matplotlib.pyplot as plt
 from sklearn.metrics import mean_absolute_percentage_error, mean_absolute_error, mean_squared_error
 
-from src.config import TARGET_UNIT, TARGET_SPEC
+from src.config import TARGET_UNIT, TARGET_COL
 from src.models import _segments
+from src import trend
 
 
 # ---------------------------------------------------------------------------
@@ -96,18 +97,24 @@ def plot_single_day(model_name, date_str, true_24h, pred_24h, ax=None, pred_colo
 
 class EvalUtils:
 
+    # Both entry points take MW values straight off the matrices. When those matrices are
+    # detrended (src/trend.py) the trend is added back here, to truth and prediction alike, so
+    # every metric and figure is in real MW. Callers whose values are already real MW (the
+    # foundation bench) pass detrended=False.
+
     @staticmethod
-    def build_detailed_df(model_name, y_true_np, y_pred_np, timestamps, hours=None):
-        # hours=None -> all output columns; otherwise restrict to the given hour indices
-        # (used to evaluate a single MoE expert on the hours it owns).
-        hours = list(range(y_true_np.shape[1])) if hours is None else list(hours)
-        dates = pd.to_datetime(timestamps).repeat(len(hours))
-        hours_arr = np.tile(np.array(hours), len(timestamps))
-        datetimes = dates + pd.to_timedelta(hours_arr, unit='h')
+    def build_detailed_df(model_name, y_true_np, y_pred_np, timestamps, detrended=True):
+        """One row per (day, hour): truth, prediction and the error columns, in real MW."""
+        if detrended:
+            y_true_np = trend.restore(y_true_np, timestamps)
+            y_pred_np = trend.restore(y_pred_np, timestamps)
+        n_h = y_true_np.shape[1]
+        dates = pd.to_datetime(timestamps).repeat(n_h)
+        datetimes = dates + pd.to_timedelta(np.tile(np.arange(n_h), len(timestamps)), unit='h')
         df = pd.DataFrame({
             'datetime': pd.to_datetime(datetimes),
-            'true_load': y_true_np[:, hours].flatten(),
-            f'{model_name}_pred': y_pred_np[:, hours].flatten(),
+            'true_load': y_true_np.flatten(),
+            f'{model_name}_pred': y_pred_np.flatten(),
         })
         df['signed_error'] = df[f'{model_name}_pred'] - df['true_load']
         df['abs_error'] = df['signed_error'].abs()
@@ -118,8 +125,8 @@ class EvalUtils:
         return df
 
     @staticmethod
-    def plot_error_distributions(model_name, hourly_mape, dow_mape, dom_mape, result_dir, hours=None):
-        hours = list(range(len(hourly_mape))) if hours is None else list(hours)
+    def plot_error_distributions(model_name, hourly_mape, dow_mape, dom_mape, result_dir):
+        hours = list(range(len(hourly_mape)))
         plt.figure(figsize=(15, 12))
 
         plt.subplot(3, 1, 1)
@@ -267,7 +274,7 @@ class EvalUtils:
 
     @staticmethod
     def plot_signed_error_vs_load(model_name, detailed_df, result_dir, train_df=None):
-        rows = [('Test', detailed_df)] + ([('Train', train_df)] if train_df is not None else [])
+        rows = [('Val', detailed_df)] + ([('Train', train_df)] if train_df is not None else [])
         n_rows = len(rows)
         fig, axes_grid = plt.subplots(n_rows, 3, figsize=(22, 5 * n_rows), squeeze=False)
         fig.suptitle(f'{model_name} — Signed Error vs Load  (+) = over-predict',
@@ -310,7 +317,7 @@ class EvalUtils:
     @staticmethod
     def plot_residuals_vs_predicted(model_name, detailed_df, result_dir, train_df=None):
         pred_col = f'{model_name}_pred'
-        rows = [('Test', detailed_df)] + ([('Train', train_df)] if train_df is not None else [])
+        rows = [('Val', detailed_df)] + ([('Train', train_df)] if train_df is not None else [])
         n_rows = len(rows)
         fig, axes_grid = plt.subplots(n_rows, 3, figsize=(22, 5 * n_rows), squeeze=False)
         fig.suptitle(f'{model_name} — Residuals vs Predicted  (+) = over-predict',
@@ -354,20 +361,44 @@ class EvalUtils:
         print(f"Residuals vs predicted saved to: {save_path}")
 
     @staticmethod
-    def evaluate_one(model_name, y_true_np, y_pred_np, timestamps, result_dir, train_df=None, hours=None):
-        # hours=None -> full 24h day (default, all models). Pass a subset of hour
-        # indices to evaluate a single MoE expert on the hours it owns; the whole
-        # suite then runs on that slice (the full-day best/worst curve is skipped,
-        # since a partial-day curve is not meaningful).
-        os.makedirs(result_dir, exist_ok=True)
-        full  = hours is None
-        hcols = list(range(y_true_np.shape[1])) if full else list(hours)
-        print(f"\n====== {model_name} Error Analysis ======")
-        if not full:
-            print(f"Hours evaluated: {hcols}")
+    def evaluate_seq(name, predict_fn, model_path, X_eval, y_true_mw, y_scaler, timestamps,
+                     result_dir, params, X_train=None, y_true_train_mw=None, timestamps_train=None):
+        """A sequence model's evaluate(): `predict_fn(model_path, X, params)` returns the scaled
+        prediction; it is inverse-transformed to (detrended) MW and handed to evaluate_one, with
+        the train panel when X_train is given. Shared by every sequence model."""
+        def to_mw(X):
+            p = predict_fn(model_path, X, params)
+            return y_scaler.inverse_transform(p.reshape(-1, 1)).reshape(p.shape)
 
-        flat_true = y_true_np[:, hcols].flatten()
-        flat_pred = y_pred_np[:, hcols].flatten()
+        train_df = None
+        if X_train is not None and y_true_train_mw is not None:
+            train_df = EvalUtils.build_detailed_df(name, y_true_train_mw, to_mw(X_train),
+                                                   timestamps_train)
+        EvalUtils.evaluate_one(name, y_true_mw, to_mw(X_eval), timestamps, result_dir, train_df)
+
+    @staticmethod
+    def evaluate_tree(name, predict_fn, model_path, X_eval, y_true, timestamps, result_dir,
+                      X_train=None, y_true_train=None, timestamps_train=None):
+        """A tree model's evaluate(): `predict_fn(model_path, X)` returns (detrended) MW."""
+        train_df = None
+        if X_train is not None and y_true_train is not None:
+            train_df = EvalUtils.build_detailed_df(name, y_true_train, predict_fn(model_path, X_train),
+                                                   timestamps_train)
+        EvalUtils.evaluate_one(name, y_true, predict_fn(model_path, X_eval), timestamps, result_dir,
+                               train_df)
+
+    @staticmethod
+    def evaluate_one(model_name, y_true_np, y_pred_np, timestamps, result_dir, train_df=None,
+                     detrended=True):
+        """The full metric + figure suite on the evaluation set (val), written to result_dir."""
+        os.makedirs(result_dir, exist_ok=True)
+        if detrended:
+            y_true_np = trend.restore(y_true_np, timestamps)
+            y_pred_np = trend.restore(y_pred_np, timestamps)
+        print(f"\n====== {model_name} Error Analysis (val) ======")
+
+        flat_true = y_true_np.flatten()
+        flat_pred = y_pred_np.flatten()
         mape = mean_absolute_percentage_error(flat_true, flat_pred) * 100
         mae  = mean_absolute_error(flat_true, flat_pred)
         rmse = np.sqrt(mean_squared_error(flat_true, flat_pred))
@@ -388,26 +419,23 @@ class EvalUtils:
 
         hourly_mape = [
             mean_absolute_percentage_error(y_true_np[:, h], y_pred_np[:, h]) * 100
-            for h in hcols
+            for h in range(y_true_np.shape[1])
         ]
-        detailed_df = EvalUtils.build_detailed_df(model_name, y_true_np, y_pred_np, timestamps, hours=hcols)
+        detailed_df = EvalUtils.build_detailed_df(model_name, y_true_np, y_pred_np, timestamps,
+                                                 detrended=False)
         dow_mape   = detailed_df.groupby('day_of_week')['mape_pct'].mean()
         dom_mape   = detailed_df.groupby('day_of_month')['mape_pct'].mean()
         daily_mape = detailed_df.groupby('date')['mape_pct'].mean().sort_values(ascending=False)
 
         # Segmented metrics: by load band, and on the most volatile hours. Both cuts are
         # defined on the TRUE target, so every model is scored on the identical point set.
-        # Only meaningful on a full 24-hour day -- a MoE expert slice is already a subset.
         seg_rows, seg_cols = ([], {})
-        if full:
-            try:
-                seg_rows, seg_cols = _segments.compute(
-                    detailed_df['datetime'], y_true_np[:, hcols].flatten(),
-                    y_pred_np[:, hcols].flatten())
-                for k, v in seg_cols.items():
-                    detailed_df[k] = v
-            except Exception as exc:                       # never fail a run over a report
-                print(f"  (segmented metrics skipped: {exc})")
+        try:
+            seg_rows, seg_cols = _segments.compute(detailed_df['datetime'], flat_true, flat_pred)
+            for k, v in seg_cols.items():
+                detailed_df[k] = v
+        except Exception as exc:                       # never fail a run over a report
+            print(f"  (segmented metrics skipped: {exc})")
 
         csv_path = os.path.join(result_dir, f'{model_name}_detailed_errors.csv')
         detailed_df.drop(columns=['date']).to_csv(csv_path, index=False)
@@ -422,44 +450,31 @@ class EvalUtils:
         peak_mask = flat_true >= peak_thr
         peak_mape = mean_absolute_percentage_error(flat_true[peak_mask], flat_pred[peak_mask]) * 100
 
-        # Unit and peak label follow PJM_TARGET, so a price run's metrics.txt says $/MWh and
-        # "top 10% price hours" rather than silently claiming megawatts.
-        U    = TARGET_UNIT
-        plab = TARGET_SPEC['peak_label']
-        # wMAPE = sum|e| / sum|y|. Reported for targets whose per-observation MAPE is
-        # dominated by small denominators -- price sits at skew 14.7 / kurtosis 398, where a
-        # handful of near-zero hours move MAPE more than the whole rest of the year.
-        wmape      = np.abs(flat_true - flat_pred).sum() / np.abs(flat_true).sum() * 100
-        peak_wmape = (np.abs(flat_true[peak_mask] - flat_pred[peak_mask]).sum()
-                      / np.abs(flat_true[peak_mask]).sum() * 100)
+        U = TARGET_UNIT
 
         txt_path = os.path.join(result_dir, f'{model_name}_metrics.txt')
         with open(txt_path, 'w') as f:
             f.write(f"{model_name} — evaluation metrics\n")
             f.write(f"generated:    {pd.Timestamp.now():%Y-%m-%d %H:%M:%S}\n")
             f.write(f"result_dir:   {result_dir}\n")
-            f.write(f"target:       {TARGET_SPEC['column']} ({U})\n")
-            f.write(f"test samples: {len(flat_true)} ({detailed_df['date'].nunique()} days)"
-                    f"{'' if full else f', hours={hcols}'}\n\n")
+            f.write(f"target:       {TARGET_COL} ({U})\n")
+            f.write(f"evaluated on: val {detailed_df['date'].min()} -> {detailed_df['date'].max()}\n")
+            f.write(f"val samples:  {len(flat_true)} ({detailed_df['date'].nunique()} days)\n\n")
             f.write(f"MAPE:      {mape:8.3f} %\n")
             f.write(f"MAE:       {mae:8.2f} {U}\n")
             f.write(f"RMSE:      {rmse:8.2f} {U}\n")
             f.write(f"ME (bias): {me:+8.2f} {U} ({bias_dir}-prediction)\n")
             f.write(f"BRS:       {brs:+8.4f} {U}/{U} ({brs_dir})\n")
-            f.write(f"Peak MAPE (top 10% {plab} hours): {peak_mape:.3f} %\n")
-            if TARGET_SPEC['report_wmape']:
-                f.write(f"wMAPE:     {wmape:8.3f} %\n")
-                f.write(f"Peak wMAPE (top 10% {plab} hours): {peak_wmape:.3f} %\n")
+            f.write(f"Peak MAPE (top 10% load hours): {peak_mape:.3f} %\n")
             f.write(f"Worst day: {daily_mape.index[0]} ({daily_mape.iloc[0]:.2f}%)\n")
             f.write(f"Best day:  {daily_mape.index[-1]} ({daily_mape.iloc[-1]:.2f}%)\n")
             if seg_rows:
                 f.write(_segments.to_text(seg_rows, U))
         print(f"Metrics summary saved to: {txt_path}")
 
-        EvalUtils.plot_error_distributions(model_name, hourly_mape, dow_mape, dom_mape, result_dir, hours=hcols)
+        EvalUtils.plot_error_distributions(model_name, hourly_mape, dow_mape, dom_mape, result_dir)
         EvalUtils.plot_error_histogram(model_name, detailed_df, result_dir)
         EvalUtils.plot_error_cdf(model_name, detailed_df, result_dir)
         EvalUtils.plot_signed_error_vs_load(model_name, detailed_df, result_dir, train_df)
         EvalUtils.plot_residuals_vs_predicted(model_name, detailed_df, result_dir, train_df)
-        if full:
-            EvalUtils.plot_best_worst_days(model_name, detailed_df, daily_mape, result_dir)
+        EvalUtils.plot_best_worst_days(model_name, detailed_df, daily_mape, result_dir)

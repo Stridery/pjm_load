@@ -15,11 +15,11 @@ the cleaned CSV and the target matrix, calls the model, and evaluates.
 Everything is configured in FOUNDATION_CONFIG (src/config.py); the flags below are per-run
 overrides of the same fields, in the style of the other standalone pipelines.
 
-Results land in results/{zone}/evaluation/ NEXT TO the 16 point models, with direct and residual
+Results land in results/{zone}/evaluation/ NEXT TO the point models, with direct and residual
 under separate model names, so the scoreboard is a single scan of one tree:
 
-    results/{zone}/evaluation/timesfm/tail_test0.16_cong_ctx512/
-    results/{zone}/evaluation/timesfm_residual/tail_test0.16_cong_ctx512/
+    results/{zone}/evaluation/timesfm/{split_tag}_ctx512/
+    results/{zone}/evaluation/timesfm_residual/{split_tag}_ctx512/
     results/{zone}/evaluation/_scoreboard.{csv,png}
 
 Deliberately NOT registered in src/models — see src/foundation/__init__.py. That keeps the daily
@@ -98,7 +98,7 @@ def main():
     print(f"zone {cfg.DATASET} | model {args.model} | modes {modes} | contexts {contexts} "
           f"| series {all_series}"
           + (f" | metered_issue {fcfg['metered_issue']}" if 'metered' in all_series else ""))
-    print(f"matrix tag {cfg.MATRIX_TAG!r} | est_to_metered {fcfg['est_to_metered']} | "
+    print(f"est_to_metered {fcfg['est_to_metered']} | "
           f"horizon {fcfg['horizon_steps']}")
 
     rows, failures = [], []
@@ -115,7 +115,7 @@ def main():
     if rows:
         print(f"\n{'=' * 72}\nthis run\n{'=' * 72}")
         print(pd.DataFrame(rows)[['name', 'series', 'mode', 'context_hours', 'MAPE', 'MAE',
-                                  'RMSE', 'ME', 'test_days']].to_string(index=False,
+                                  'RMSE', 'ME', 'val_days']].to_string(index=False,
                                                           float_format=lambda v: f'{v:.3f}'))
     for mode, ctx, err in failures:
         print(f"FAILED  {mode}/ctx{ctx}: {err}", file=sys.stderr)

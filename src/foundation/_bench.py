@@ -1,6 +1,6 @@
 """One benchmark run: (adapter, mode, context length) -> scores and figures on disk.
 
-The run is pinned to the same test days as the 16 point models by taking the day list and the
+The run is pinned to the same val (evaluation) days as the point models by taking the day list and the
 truth from the y matrix rather than re-splitting the cleaned CSV. That matters more than it
 looks: the matrix builder drops days with no complete 48 h weather forecast and (when the block
 is on) days with no Day-Ahead congestion data, so a fresh split of the CSV would score a
@@ -18,7 +18,8 @@ from sklearn.metrics import (mean_absolute_error, mean_absolute_percentage_error
 from tqdm import tqdm
 
 import src.config as cfg
-from src.feature_engine import _split_indices
+from src.feature_engine import split_by_date
+from src import trend
 from src.models._eval_utils import EvalUtils
 from src.foundation import _calibrate, _context
 from src.foundation.registry import get as get_adapter
@@ -38,17 +39,7 @@ MODES = ('direct', 'residual')
 # only the UNVERIFIED value would have existed, and PJM revises it. That revision is not
 # recoverable from this data (no archived snapshots), so metered-context scores carry an
 # unmeasured optimism. It is expected to be small, but it is not zero and it is one-directional.
-#   'rt_price'  — the Real-Time zonal price. Realised hour by hour during the operating day,
-#                 so at the cutoff it is available through exactly the same last hour as
-#                 preliminary load: extra_lag is 0 and the geometry is the 48-step one, NOT
-#                 metered's 72-step one. Only reachable with PJM_TARGET=rt_price, where the
-#                 truth matrix is price too; pairing a price context with a load target would
-#                 be a category error, so the two are checked against each other below.
-SERIES = {'estimated': 'Load_Estimated', 'metered': 'Load', 'rt_price': 'LMP_RT_Total'}
-
-# Which context series belongs to which PJM_TARGET. A run is refused rather than allowed to
-# forecast one series and score it against another.
-SERIES_TARGET = {'estimated': 'load', 'metered': 'load', 'rt_price': 'rt_price'}
+SERIES = {'estimated': 'Load_Estimated', 'metered': 'Load'}
 
 
 def _score(y_true, y_pred):
@@ -78,22 +69,24 @@ def model_dir(adapter, mode):
 
 def run_tag(feature_cfg, context_hours, series='estimated', issue='day_of'):
     suffix = '' if series != 'metered' else ('_met' if issue == 'day_of' else '_met_da')
-    return (f"{feature_cfg['split_strategy']}_test{feature_cfg['test_frac']}"
-            f"{cfg.MATRIX_TAG}_ctx{context_hours}{suffix}")
+    return f"{cfg.split_tag()}_ctx{context_hours}{suffix}"
 
 
 def _load_truth(feature_cfg):
     lb, hh = feature_cfg['lookback_hours'], feature_cfg['latest_info_hour']
-    path = os.path.join(cfg.MATRIX_DIR, f'y_opt_lb{lb}_h{hh}{cfg.MATRIX_TAG}{cfg.TARGET_TAG}.csv')
+    path = os.path.join(cfg.MATRIX_DIR, f'y_opt_lb{lb}_h{hh}.csv')
     if not os.path.exists(path):
         raise FileNotFoundError(
             f"No target matrix at {path}. It carries the day list this benchmark must score to "
-            f"stay comparable with the 16 point models. Build it with:\n"
+            f"stay comparable with the point models. Build it with:\n"
             f"    PJM_DATASET={cfg.DATASET} python -c "
             f"'import src.config as c; from src.feature_engine import build_or_load_matrix; "
             f"build_or_load_matrix(c.CLEANED_PATH, c.MATRIX_DIR)'")
     y = pd.read_csv(path, index_col=0, parse_dates=True)
-    return y, np.array([d.date() for d in y.index]), y[[f'h{i}' for i in range(24)]].values
+    # The foundation model forecasts the raw series, so truth must be raw MW too: add back the
+    # trend a detrended y matrix was built without (src/trend.py; a no-op otherwise).
+    y_mw = trend.restore(y[[f'h{i}' for i in range(24)]].values, y.index)
+    return y, np.array([d.date() for d in y.index]), y_mw
 
 
 def _batched_forecast(adapter, contexts, horizon, params, batch_size, label,
@@ -118,12 +111,6 @@ def run_one(adapter_name, mode, context_hours, fcfg=None, feature_cfg=None, seri
     series = series or fcfg.get('series', 'estimated')
     if series not in SERIES:
         raise ValueError(f"series must be one of {sorted(SERIES)}, got {series!r}")
-    if SERIES_TARGET[series] != cfg.TARGET:
-        raise ValueError(
-            f"series={series!r} forecasts {SERIES[series]}, but PJM_TARGET={cfg.TARGET!r} scores "
-            f"{cfg.TARGET_COL}. The truth comes from the y matrix, so this would compare a "
-            f"forecast of one series against another. Use "
-            f"PJM_TARGET={SERIES_TARGET[series]} for series={series!r}.")
     # Metered trails preliminary by ~1 day, and 'metered_issue' says which way that is paid for:
     # 'day_of' keeps the horizon at 48 and gives up the day-ahead issue time (the forecast can
     # first be made at the START of the target day); 'day_ahead' keeps the issue time and pays
@@ -139,10 +126,7 @@ def run_one(adapter_name, mode, context_hours, fcfg=None, feature_cfg=None, seri
     # downward correction). It is a property of the MODE, not of the adapter's config.
     params = {**fcfg['adapters'].get(adapter_name, {}),
               'device': fcfg.get('device', 'auto'),
-              'series_is_positive': mode == 'direct',
-              # The RT price channels ride the SAME switch the point models use, so the run tag
-              # already tells the two arms apart and an A/B is two runs.
-              'include_prices': bool(cfg.LMP_CONFIG['enabled'])}
+              'series_is_positive': mode == 'direct'}
 
     name = eval_name(adapter_name, mode, context_hours, series, issue)
     result_dir = os.path.join(fcfg['result_root'], model_dir(adapter_name, mode),
@@ -177,15 +161,17 @@ def run_one(adapter_name, mode, context_hours, fcfg=None, feature_cfg=None, seri
         raise SystemExit(f"No usable day at context {context_hours} h — the record is too short.")
 
     # --- the split, taken on the FULL matrix so it matches the point models exactly ------
-    train_pos, test_pos = _split_indices(len(y_idx), feature_cfg['split_strategy'],
-                                         feature_cfg['test_frac'], feature_cfg['random_state'])
+    # config.SPLIT_DATES. Scored on VAL, like every point model; "train" is the train window
+    # (nothing is fitted). `test_pos` / `is_test` below name the EVALUATION set, i.e. val.
+    train_pos, test_pos = split_by_date(y_idx.index)[:2]
     kept = np.where(ok)[0]
+    kept = kept[np.isin(kept, np.concatenate([train_pos, test_pos]))]   # test days: never scored
     is_test = np.isin(kept, test_pos)
     dropped_test = len(test_pos) - int(is_test.sum())
     print(f"days: {len(kept)}/{len(target_days)} usable   "
-          f"test {int(is_test.sum())}/{len(test_pos)}   train {int((~is_test).sum())}/{len(train_pos)}")
+          f"val {int(is_test.sum())}/{len(test_pos)}   train {int((~is_test).sum())}/{len(train_pos)}")
     if dropped_test:
-        print(f"  !! {dropped_test} TEST day(s) dropped for lack of history at this context "
+        print(f"  !! {dropped_test} VAL day(s) dropped for lack of history at this context "
               f"length — scores are NOT on the same day set as the point models.")
 
     # Forecast only what will actually be scored. Without this a default run puts all 1942 days
@@ -193,7 +179,7 @@ def run_one(adapter_name, mode, context_hours, fcfg=None, feature_cfg=None, seri
     # 200M-parameter model is the whole runtime.
     if not fcfg.get('eval_train'):
         kept, is_test = kept[is_test], np.ones(int(is_test.sum()), dtype=bool)
-        print(f"  (train split not evaluated — forecasting the {len(kept)} test days only)")
+        print(f"  (train split not evaluated — forecasting the {len(kept)} val days only)")
 
     # --- the series the model sees ------------------------------------------------------
     ctx_series = raw if mode == 'direct' else _context.residual_series(raw, extra_lag)
@@ -220,8 +206,7 @@ def run_one(adapter_name, mode, context_hours, fcfg=None, feature_cfg=None, seri
         for h in sorted(set(need_kept.tolist())):
             g = np.where(need_kept == h)[0]
             gpo, gpf = COV.build(df, ept_dates, ept_hours, cutoff[kept][g], target_days[kept][g],
-                                 fc_hourly, include_prices=bool(params.get('include_prices', True)),
-                                 context_hours=context_hours, horizon=int(h),
+                                 fc_hourly, context_hours=context_hours, horizon=int(h),
                                  exclude=(SERIES[series],))
             for j, i in enumerate(g):
                 po[i], pf[i] = gpo[j], gpf[j]
@@ -229,17 +214,15 @@ def run_one(adapter_name, mode, context_hours, fcfg=None, feature_cfg=None, seri
         if not have.all():
             lost_test = int((~have & is_test).sum())
             print(f"  covariates: {int((~have).sum())} day(s) dropped for want of a 48 h "
-                  f"forecast ({lost_test} of them in the test split)")
+                  f"forecast ({lost_test} of them in the val split)")
             kept, is_test, contexts = kept[have], is_test[have], contexts[have]
             need_kept = need_kept[have]
             po = [x for x, k in zip(po, have) if k]
             pf = [x for x, k in zip(pf, have) if k]
         past_only, past_future = po, pf
-        names = COV.channel_names(bool(params.get('include_prices', True)),
-                                  exclude=(SERIES[series],))
+        names = COV.channel_names(exclude=(SERIES[series],))
         print(f"  covariates: past_only {len(names['past_only'])}x{context_hours}, "
-              f"past_future {len(names['past_future'])}x{context_hours + horizon}"
-              f"  (prices {'on' if params.get('include_prices', True) else 'off'})")
+              f"past_future {len(names['past_future'])}x{context_hours + horizon}")
     if not np.isfinite(contexts).all():
         raise SystemExit("Non-finite values in the context windows — the cleaned CSV has holes.")
 
@@ -303,13 +286,15 @@ def run_one(adapter_name, mode, context_hours, fcfg=None, feature_cfg=None, seri
         bad = int((~np.isfinite(pred)).any(axis=1).sum())
         raise SystemExit(f"{bad} day(s) came back with non-finite predictions.")
 
-    # --- evaluation: the same suite the 16 point models get -----------------------------
+    # --- evaluation: the same suite the point models get -----------------------------
     ts_test = pd.to_datetime(y_idx.index[kept][is_test])
     train_df = None
     if fcfg.get('eval_train'):
         train_df = EvalUtils.build_detailed_df(name, y_true[~is_test], pred[~is_test],
-                                               pd.to_datetime(y_idx.index[kept][~is_test]))
-    EvalUtils.evaluate_one(name, y_true[is_test], pred[is_test], ts_test, result_dir, train_df)
+                                               pd.to_datetime(y_idx.index[kept][~is_test]),
+                                               detrended=False)
+    EvalUtils.evaluate_one(name, y_true[is_test], pred[is_test], ts_test, result_dir, train_df,
+                           detrended=False)                    # both already raw MW
 
     # --- what EvalUtils has no slot for, appended to its own metrics file ---------------
     scores = _score(y_true[is_test], pred[is_test])
@@ -319,16 +304,16 @@ def run_one(adapter_name, mode, context_hours, fcfg=None, feature_cfg=None, seri
         f.write(f"context series: {SERIES[series]} ({series}"
                 + (f", {issue})" if series == 'metered' else ")") + "\n")
         if series == 'metered':
-            f.write(f"issue time:     {'target day 00:00 (day-of)' if issue == 'day_of' else 'target day - 1 at 00:00 (same as the 16 point models)'}\n")
+            f.write(f"issue time:     {'target day 00:00 (day-of)' if issue == 'day_of' else 'target day - 1 at 00:00 (same as the point models)'}\n")
         f.write(f"mode:           {mode}\n")
         f.write(f"context_hours:  {context_hours}\n")
         f.write(f"horizon_steps:  {horizon}\n")
         f.write(f"checkpoint:     {params.get('checkpoint', '-')}\n")
         f.write(f"est_to_metered: {fcfg.get('est_to_metered') if mode == 'direct' else 'n/a (cancels)'}\n")
-        f.write(f"test days:      {int(is_test.sum())} of {len(test_pos)} in the matrix"
+        f.write(f"val days:       {int(is_test.sum())} of {len(test_pos)} in the matrix"
                 f"{'  (INCOMPLETE)' if dropped_test else ''}\n")
         if extra:
-            f.write("\nreference points on the same test days:\n")
+            f.write("\nreference points on the same val days:\n")
             for tag, arr in extra:
                 s = _score(y_true[is_test], arr[is_test])
                 f.write(f"  {tag:28s} MAPE {s['MAPE']:6.3f} %   MAE {s['MAE']:8.2f} {cfg.TARGET_UNIT}\n")
@@ -337,10 +322,10 @@ def run_one(adapter_name, mode, context_hours, fcfg=None, feature_cfg=None, seri
                 'series': series, 'metered_issue': issue if series == 'metered' else None,
                 'extra_lag_days': extra_lag,
                 'context_hours': context_hours, 'horizon_steps': horizon,
-                'matrix_tag': cfg.MATRIX_TAG, 'params': {k: v for k, v in params.items()},
+                'params': {k: v for k, v in params.items()},
                 'est_to_metered': fcfg.get('est_to_metered') if mode == 'direct' else None,
                 'hourly_ratio': None if ratio is None else ratio.tolist(),
-                'test_days': int(is_test.sum()), 'test_days_in_matrix': len(test_pos),
+                'val_days': int(is_test.sum()), 'val_days_in_matrix': len(test_pos),
                 'scores': scores}
     with open(os.path.join(result_dir, 'run_manifest.json'), 'w') as f:
         json.dump(manifest, f, indent=2, default=str)
@@ -349,4 +334,4 @@ def run_one(adapter_name, mode, context_hours, fcfg=None, feature_cfg=None, seri
     return {'model': model_dir(adapter_name, mode),
             'run': run_tag(feature_cfg, context_hours, series, issue),
             'name': name, 'context_hours': context_hours, 'mode': mode, 'series': series, **scores,
-            'test_days': int(is_test.sum())}
+            'val_days': int(is_test.sum())}

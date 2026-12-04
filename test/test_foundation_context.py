@@ -29,7 +29,7 @@ import pandas as pd
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import src.config as cfg                                              # noqa: E402
-from src.feature_engine import _split_indices                         # noqa: E402
+from src.feature_engine import split_by_date                          # noqa: E402
 from src.foundation import _context as C                              # noqa: E402
 from src.models._residual import baseline_from_windows                # noqa: E402
 
@@ -45,11 +45,11 @@ def check(name, ok, detail=''):
 def main():
     fc = cfg.TREE_FEATURE_CONFIG
     lb, hh = fc['lookback_hours'], fc['latest_info_hour']
-    print(f"zone {cfg.DATASET} | lookback {lb} | latest_info_hour {hh} | tag {cfg.MATRIX_TAG!r}\n")
+    print(f"zone {cfg.DATASET} | lookback {lb} | latest_info_hour {hh}\n")
 
     df, dates, hours = C.load_frame(cfg.CLEANED_PATH)
     est = df['Load_Estimated'].values
-    y = pd.read_csv(os.path.join(cfg.MATRIX_DIR, f'y_opt_lb{lb}_h{hh}{cfg.MATRIX_TAG}.csv'),
+    y = pd.read_csv(os.path.join(cfg.MATRIX_DIR, f'y_opt_lb{lb}_h{hh}.csv'),
                     index_col=0, parse_dates=True)
     days = np.array([d.date() for d in y.index])
     y_all = y[[f'h{i}' for i in range(24)]].values
@@ -67,7 +67,7 @@ def main():
     check('every day reached within 50 steps', need.max() <= 50, f'max {need.max()}')
 
     # 2 -- day coverage
-    _, test_pos = _split_indices(len(y), fc['split_strategy'], fc['test_frac'], fc['random_state'])
+    test_pos = split_by_date(y.index)[1]   # the evaluation set (val)
     for L in cfg.FOUNDATION_CONFIG['context_hours']:
         ok = C.usable(cut, L, 50, len(df), spans, days, warmup=C.BASELINE_WARMUP)
         n_test = int(np.isin(np.where(ok)[0], test_pos).sum())

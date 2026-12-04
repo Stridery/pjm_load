@@ -55,12 +55,8 @@ def predict(model_path, X):
 # Evaluation
 # ---------------------------------------------------------------------------
 
-def evaluate(model_path, X_test, y_true_np, timestamps, result_dir,
+def evaluate(model_path, X_eval, y_true_np, timestamps, result_dir,
              X_train=None, y_true_train=None, timestamps_train=None):
-    """Predict then run the full evaluation suite. Pass X_train to include train subplot."""
-    y_pred = predict(model_path, X_test)
-    train_df = None
-    if X_train is not None and y_true_train is not None:
-        y_pred_train = predict(model_path, X_train)
-        train_df = EvalUtils.build_detailed_df('XGBOOST', y_true_train, y_pred_train, timestamps_train)
-    EvalUtils.evaluate_one('XGBOOST', y_true_np, y_pred, timestamps, result_dir, train_df)
+    """Predict then run the full evaluation suite (EvalUtils.evaluate_tree)."""
+    EvalUtils.evaluate_tree('XGBOOST', predict, model_path, X_eval, y_true_np, timestamps, result_dir,
+                            X_train, y_true_train, timestamps_train)

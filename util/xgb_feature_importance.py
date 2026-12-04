@@ -19,7 +19,7 @@ splits and over-rewards high-cardinality columns.
 Usage
   PJM_DATASET=dom python util/xgb_feature_importance.py
   PJM_DATASET=dom python util/xgb_feature_importance.py --importance weight --top 40
-  python util/xgb_feature_importance.py --model-path models/dom/xgboost/tail_test0.1/xgboost_24_models.pkl
+  python util/xgb_feature_importance.py --model-path models/dom/xgboost/<run tag>/xgboost_24_models.pkl
 
 Prints tables and writes CSVs + a bar chart to results/<dataset>/diagnostics/.
 """
@@ -46,9 +46,8 @@ _LAG_RE = re.compile(r'_h(\d+)$')          # trailing "_h<k>" = flattened lookba
 
 
 def default_model_path():
-    tf = cfg.TREE_FEATURE_CONFIG
-    tag = f"{tf['split_strategy']}_test{tf['test_frac']}"
-    return os.path.join(cfg.MODEL_ROOT, 'xgboost', tag, 'xgboost_24_models.pkl')
+    from src.models._utils import run_tag
+    return os.path.join(cfg.MODEL_ROOT, 'xgboost', run_tag(), 'xgboost_24_models.pkl')
 
 
 def _split_name(col):

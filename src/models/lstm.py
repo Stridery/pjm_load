@@ -56,11 +56,11 @@ class LSTMModel(nn.Module):
 # Training
 # ---------------------------------------------------------------------------
 
-def train(X_3d, y_3d, mask_3d, params=None, feature_cfg=None, dataset=None):
+def train(X_3d, y_3d, mask_3d, timestamps_3d, params=None, feature_cfg=None, dataset=None):
     print("\n--- Training LSTM ---")
     train_sequence(
         LSTMModel, 'lstm', 'lstm_best.pth',
-        X_3d, y_3d, mask_3d,
+        X_3d, y_3d, mask_3d, timestamps_3d,
         params or LSTM_PARAMS,
         feature_cfg or LSTM_FEATURE_CONFIG,
         dataset,
@@ -85,19 +85,8 @@ def predict(model_path, X_np, params):
 # Evaluation
 # ---------------------------------------------------------------------------
 
-def evaluate(model_path, X_test, y_true_mw, y_scaler, timestamps, result_dir,
+def evaluate(model_path, X_eval, y_true_mw, y_scaler, timestamps, result_dir,
              params=None, X_train=None, y_true_train_mw=None, timestamps_train=None):
-    """Predict, inverse-transform, then run the full evaluation suite. Pass X_train to include train subplot."""
-    params = params or LSTM_PARAMS
-    y_pred_scaled = predict(model_path, X_test, params)
-    N, P = y_pred_scaled.shape
-    y_pred_mw = y_scaler.inverse_transform(y_pred_scaled.flatten().reshape(-1, 1)).reshape(N, P)
-
-    train_df = None
-    if X_train is not None and y_true_train_mw is not None:
-        y_ptr = predict(model_path, X_train, params)
-        N2, P2 = y_ptr.shape
-        y_pred_train_mw = y_scaler.inverse_transform(y_ptr.flatten().reshape(-1, 1)).reshape(N2, P2)
-        train_df = EvalUtils.build_detailed_df('LSTM', y_true_train_mw, y_pred_train_mw, timestamps_train)
-
-    EvalUtils.evaluate_one('LSTM', y_true_mw, y_pred_mw, timestamps, result_dir, train_df)
+    """Predict, inverse-transform, then run the full evaluation suite (EvalUtils.evaluate_seq)."""
+    EvalUtils.evaluate_seq('LSTM', predict, model_path, X_eval, y_true_mw, y_scaler, timestamps,
+                           result_dir, params or LSTM_PARAMS, X_train, y_true_train_mw, timestamps_train)
