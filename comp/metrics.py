@@ -121,9 +121,11 @@ def score_oof(oof_df, alpha=C.PI_ALPHA):
 
 
 def dual_report(oof_df, alpha=C.PI_ALPHA):
-    """Return both Full-Year and Winter-Matched (Weeks 53-62 & 96-104) metric dicts."""
-    winter_mask = oof_df['origin_week'].isin(C.WINTER_WEEKS)
+    """Return Full-Year, exact Jan-Feb target season, and Extended Winter metric dicts."""
+    jf_mask = oof_df['origin_week'].isin(C.JAN_FEB_WEEKS)
+    win_mask = oof_df['origin_week'].isin(C.WINTER_WEEKS)
     return {
         'full_year': score_oof(oof_df, alpha=alpha),
-        'winter': score_oof(oof_df.loc[winter_mask], alpha=alpha),
+        'jan_feb': score_oof(oof_df.loc[jf_mask], alpha=alpha),
+        'winter': score_oof(oof_df.loc[win_mask], alpha=alpha),
     }

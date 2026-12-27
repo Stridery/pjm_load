@@ -1,18 +1,12 @@
-"""Round-2 52-Window Expanding Rolling Origin CV Ablation Suite (designed for PACE CPU nodes).
+"""Round-3 Streamlined CAISO + Mid-Jan-to-Mid-Feb Rolling Origin CV Ablation Suite.
 
-Tests each Round-2 hypothesis cleanly with controlled A/B ablations:
-  A. Round-1 champion baseline (`10_lgbm_raw_monotone` + 3-regime residual quantiles)
-  B. Transition & cleaned-solar features (NO fuel_hat) vs WITH Stage-0 `fuel_hat` A/B
-  C. Tighter Huber delta (0.8 / 1.2) & L1+Huber blend (targeting +0.07 evening bias)
-  D. Architecture comparison: Hourly vs Daily-Level Reconciled vs Orthogonal (Level + Shape)
-     vs 3-Regime Physics-Residual boosting
-  E. Interval Head comparison: 3-Regime Anchor Residual Quantiles vs True OOF Point-Residual Quantiles
-  F. CatBoost raw + LightGBM/CatBoost clean 2-model blend (auto-skipped if catboost not installed)
-  G. Step-5 CQR calibration ablation (incl. strictly causal trailing-window rolling_asym)
+9 lean, high-signal LightGBM experiments (~5-8 min total on PACE 16 CPUs) with 3-tier reporting:
+  1. Full-Year 52 weekly origins (2,496 h)
+  2. Exact Mid-Jan to Mid-Feb target season (Weeks 53-57 & 103-104; 336 h)
+  3. Extended Winter (Weeks 53-60 & 98-104; 720 h)
 
 Usage:
-    python scripts/comp_cv.py --stage all --run ablation_r2 --jobs 16
-    python scripts/comp_cv.py --stage lgbm --run ablation_r2 --jobs 8
+    python scripts/comp_cv.py --run ablation_r3 --jobs 16
 """
 
 import sys as _sys
@@ -20,22 +14,16 @@ import pathlib as _pathlib
 _sys.path.insert(0, str(_pathlib.Path(__file__).resolve().parent.parent))
 
 import argparse
-import importlib.util
 import os
 import time
 import warnings
-import numpy as np
 import pandas as pd
 
 warnings.filterwarnings('ignore', message=".*eval_set.*deprecated.*")
 
 from comp import config as C
 from comp import cv, data, intervals, metrics
-from comp.models import UnifiedForecaster
-
-
-def _has_catboost():
-    return importlib.util.find_spec('catboost') is not None
+from comp.models import CAISOForecaster
 
 
 def _flat_row(name, subset_dict, elapsed_s):
@@ -67,8 +55,8 @@ def _evening_bias(oof_df):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--stage', choices=('lgbm', 'all'), default='all')
-    ap.add_argument('--run', default='ablation_r2')
+    ap.add_argument('--stage', default='all')   # kept for CLI compatibility with sbatch
+    ap.add_argument('--run', default='ablation_r3')
     ap.add_argument('--jobs', type=int, default=None)
     args = ap.parse_args()
 
@@ -77,104 +65,73 @@ def main():
 
     df, n_train, clean_stats = data.load(clean_solar=True)
     origins = cv.rolling_origins(df, n_train)
-    has_cb = _has_catboost()
     print(f"Dataset: {n_train} h ({n_train // 24} days) | Origins: {len(origins)} weekly windows "
-          f"({len(origins) * 48} h) | jobs={args.jobs} | catboost={has_cb}")
+          f"({len(origins) * 48} h) | jobs={args.jobs}")
     print(f"Solar cleaning stats: {clean_stats}", flush=True)
 
     f_r1 = C.CORE_FEATURES_R1
-    f_no_fh = C.CORE_FEATURES_R2_NO_FUELHAT
-    f_fh = C.CORE_FEATURES_R2_WITH_FUELHAT
-    d_no_fh = C.DAILY_LEVEL_FEATURES_NO_FUELHAT
-    d_fh = C.DAILY_LEVEL_FEATURES_WITH_FUELHAT
+    f_r3 = C.CORE_FEATURES_R3
+    d_cols = C.DAILY_LEVEL_FEATURES
 
     experiments = [
-        # --- A. Round-1 champion anchor (R1 features + unified 3-regime residual quantiles) ---
-        ('01_r1_lgbm_mono_hub18', f_r1, (),
-         lambda: UnifiedForecaster(f_r1, use_fuel_hat=False, family='lgbm', arch_mode='hourly',
-                                   point_loss='huber', huber_delta=1.8, monotone=True,
-                                   interval_mode='regime_resid_q')),
+        # 1. Exact Round-1 champion anchor
+        ('01_r1_raw_mono', f_r1, (),
+         lambda: CAISOForecaster(f_r1, target_mode='raw', regime_split=False,
+                                 huber_delta=1.8, monotone=True, half_life_days=None,
+                                 reconcile_weight=0.0, interval_mode='regime_resid_q')),
 
-        # --- B. Clean A/B: R2 transition/solar features (NO fuel_hat) vs WITH fuel_hat ---
-        ('02_r2_nofuelhat_hub18', f_no_fh, (),
-         lambda: UnifiedForecaster(f_no_fh, use_fuel_hat=False, family='lgbm', arch_mode='hourly',
-                                   point_loss='huber', huber_delta=1.8, monotone=True,
-                                   interval_mode='regime_resid_q')),
-        ('03_r2_fuelhat_hub18', f_fh, (),
-         lambda: UnifiedForecaster(f_fh, use_fuel_hat=True, family='lgbm', arch_mode='hourly',
-                                   point_loss='huber', huber_delta=1.8, monotone=True,
-                                   interval_mode='regime_resid_q')),
+        # 2. Pure A/B of the 7 surgical CAISO + 7d-delta features
+        ('02_r3_raw_mono', f_r3, (),
+         lambda: CAISOForecaster(f_r3, target_mode='raw', regime_split=False,
+                                 huber_delta=1.8, monotone=True, half_life_days=None,
+                                 reconcile_weight=0.0, interval_mode='regime_resid_q')),
 
-        # --- C. Tighter Huber delta & L1+Huber (kill +0.07 evening summer-spike bias) ---
-        ('04_r2_fuelhat_hub10', f_fh, (),
-         lambda: UnifiedForecaster(f_fh, use_fuel_hat=True, family='lgbm', arch_mode='hourly',
-                                   point_loss='huber', huber_delta=1.0, monotone=True,
-                                   interval_mode='regime_resid_q')),
-        ('05_r2_fuelhat_l1hub', f_fh, (),
-         lambda: UnifiedForecaster(f_fh, use_fuel_hat=True, family='lgbm', arch_mode='hourly',
-                                   point_loss='l1_huber_blend', huber_delta=1.0, monotone=True,
-                                   interval_mode='regime_resid_q')),
-        ('06_r2_nofuelhat_hub10', f_no_fh, (),
-         lambda: UnifiedForecaster(f_no_fh, use_fuel_hat=False, family='lgbm', arch_mode='hourly',
-                                   point_loss='huber', huber_delta=1.0, monotone=True,
-                                   interval_mode='regime_resid_q')),
+        # 3. Exponential recency weighting (180d half-life) to kill Year-1 pre-BESS bias
+        ('03_r3_raw_rec180', f_r3, (),
+         lambda: CAISOForecaster(f_r3, target_mode='raw', regime_split=False,
+                                 huber_delta=1.8, monotone=True, half_life_days=180,
+                                 reconcile_weight=0.0, interval_mode='regime_resid_q')),
 
-        # --- D. Level + Shape architecture comparison (Reconciled vs Orthogonal vs 3-Regime Resid) ---
-        ('07_r2_reconciled_w35', f_fh, d_fh,
-         lambda: UnifiedForecaster(f_fh, daily_cols=d_fh, use_fuel_hat=True, family='lgbm',
-                                   arch_mode='reconciled', reconcile_weight=0.35,
-                                   point_loss='huber', huber_delta=1.0, monotone=True,
-                                   interval_mode='regime_resid_q')),
-        ('08_r2_reconciled_nofh', f_no_fh, d_no_fh,
-         lambda: UnifiedForecaster(f_no_fh, daily_cols=d_no_fh, use_fuel_hat=False, family='lgbm',
-                                   arch_mode='reconciled', reconcile_weight=0.35,
-                                   point_loss='huber', huber_delta=1.0, monotone=True,
-                                   interval_mode='regime_resid_q')),
-        ('09_r2_orthogonal_lvsh', f_fh, d_fh,
-         lambda: UnifiedForecaster(f_fh, daily_cols=d_fh, use_fuel_hat=True, family='lgbm',
-                                   arch_mode='orthogonal', point_loss='huber', huber_delta=1.0,
-                                   monotone=True, interval_mode='regime_resid_q')),
-        ('10_r2_regime_resid_pt', f_fh, (),
-         lambda: UnifiedForecaster(f_fh, use_fuel_hat=True, family='lgbm',
-                                   arch_mode='regime_resid', point_loss='huber', huber_delta=1.0,
-                                   monotone=False, interval_mode='regime_resid_q')),
+        # 4. NEW: Supply-Curve 7d-Residual Delta Model (lmp - lmp_7d_same_hr_mean)
+        ('04_r3_delta7d', f_r3, (),
+         lambda: CAISOForecaster(f_r3, target_mode='delta7d', regime_split=False,
+                                 huber_delta=1.8, monotone=True, half_life_days=None,
+                                 reconcile_weight=0.0, interval_mode='regime_resid_q')),
 
-        # --- E. True OOF Point-Residual Quantiles vs 3-Regime Anchor Residual Quantiles ---
-        ('11_r2_oof_point_resid_q', f_fh, d_fh,
-         lambda: UnifiedForecaster(f_fh, daily_cols=d_fh, use_fuel_hat=True, family='lgbm',
-                                   arch_mode='reconciled', reconcile_weight=0.35,
-                                   point_loss='huber', huber_delta=1.0, monotone=True,
-                                   interval_mode='oof_point_resid_q')),
+        # 5. Supply-Curve 7d-Residual Delta + 180d recency weighting
+        ('05_r3_delta7d_rec180', f_r3, (),
+         lambda: CAISOForecaster(f_r3, target_mode='delta7d', regime_split=False,
+                                 huber_delta=1.8, monotone=True, half_life_days=180,
+                                 reconcile_weight=0.0, interval_mode='regime_resid_q')),
+
+        # 6. 3-Regime Separate LightGBMs (Overnight / Daytime Solar / Evening Peak) on Raw
+        ('06_r3_regime3_raw', f_r3, (),
+         lambda: CAISOForecaster(f_r3, target_mode='raw', regime_split=True,
+                                 huber_delta=1.8, monotone=True, half_life_days=180,
+                                 reconcile_weight=0.0, interval_mode='regime_resid_q')),
+
+        # 7. 3-Regime Separate LightGBMs on 7d-Residual Delta
+        ('07_r3_regime3_delta7d', f_r3, (),
+         lambda: CAISOForecaster(f_r3, target_mode='delta7d', regime_split=True,
+                                 huber_delta=1.8, monotone=True, half_life_days=180,
+                                 reconcile_weight=0.0, interval_mode='regime_resid_q')),
+
+        # 8. Clean 2-Head Hybrid (50% Raw + 50% Delta7d, rec180) + Daily Reconciliation (w=0.25)
+        ('08_r3_hybrid_rec', f_r3, d_cols,
+         lambda: CAISOForecaster(f_r3, target_mode='hybrid', hybrid_delta_weight=0.5,
+                                 regime_split=False, huber_delta=1.8, monotone=True,
+                                 half_life_days=180, reconcile_weight=0.25,
+                                 interval_mode='regime_resid_q')),
+
+        # 9. Best Hybrid + True OOF Point-Residual Quantiles
+        ('09_r3_hybrid_oof_q', f_r3, d_cols,
+         lambda: CAISOForecaster(f_r3, target_mode='hybrid', hybrid_delta_weight=0.5,
+                                 regime_split=False, huber_delta=1.8, monotone=True,
+                                 half_life_days=180, reconcile_weight=0.25,
+                                 interval_mode='oof_point_resid_q')),
     ]
 
-    if args.stage == 'all' and has_cb:
-        experiments.extend([
-            # --- F. Raw CatBoost & clean 2-model LightGBM + CatBoost blend ---
-            ('12_r2_catboost_hourly', f_fh, (),
-             lambda: UnifiedForecaster(f_fh, use_fuel_hat=True, family='catboost', arch_mode='hourly',
-                                       point_loss='huber', huber_delta=1.0, monotone=False,
-                                       interval_mode='regime_resid_q')),
-            ('13_r2_blend_hourly', f_fh, (),
-             lambda: UnifiedForecaster(f_fh, use_fuel_hat=True, family='blend', arch_mode='hourly',
-                                       point_loss='huber', huber_delta=1.0, monotone=True,
-                                       interval_mode='regime_resid_q')),
-            ('14_r2_blend_reconciled', f_fh, d_fh,
-             lambda: UnifiedForecaster(f_fh, daily_cols=d_fh, use_fuel_hat=True, family='blend',
-                                       arch_mode='reconciled', reconcile_weight=0.35,
-                                       point_loss='huber', huber_delta=1.0, monotone=True,
-                                       interval_mode='regime_resid_q')),
-            ('15_r2_blend_rec_oof_q', f_fh, d_fh,
-             lambda: UnifiedForecaster(f_fh, daily_cols=d_fh, use_fuel_hat=True, family='blend',
-                                       arch_mode='reconciled', reconcile_weight=0.35,
-                                       point_loss='huber', huber_delta=1.0, monotone=True,
-                                       interval_mode='oof_point_resid_q')),
-        ])
-    elif args.stage == 'all' and not has_cb:
-        print("NOTE: catboost not installed in this .venv; skipping CatBoost/blend rows.\n"
-              "      To include them, run `.venv/bin/pip install catboost` on a login node.",
-              flush=True)
-
-    full_rows, winter_rows = [], []
+    full_rows, jf_rows, winter_rows = [], [], []
     oofs = {}
     t_start = time.time()
 
@@ -182,65 +139,67 @@ def main():
         oof, rep, secs = cv.run_rolling_cv(
             df, n_train, fcols, factory, origins=origins,
             extra_required=extra_req, cqr_mode='sym_horizon',
-            n_jobs=args.jobs, check_leakage=(idx in (0, 2)),
+            n_jobs=args.jobs, check_leakage=(idx in (0, 1)),
         )
         oofs[name] = oof
         row_fy = _flat_row(name, rep['full_year'], secs)
         row_fy['eve_ME'] = _evening_bias(oof)
+        row_jf = _flat_row(name, rep['jan_feb'], secs)
         row_wi = _flat_row(name, rep['winter'], secs)
         full_rows.append(row_fy)
+        jf_rows.append(row_jf)
         winter_rows.append(row_wi)
 
-        fy, wi = rep['full_year'], rep['winter']
+        fy, jf, wi = rep['full_year'], rep['jan_feb'], rep['winter']
         print(
-            f"  [{idx + 1:2d}/{len(experiments)}] {name:24s} | "
-            f"ALL MAE {fy['MAE']:.4f} RMSE {fy['RMSE']:.4f} F1 {fy['F1_ext']:.3f} "
-            f"Wink {fy['Winkler']:.3f} cov {fy['coverage']:.3f} eveME {row_fy['eve_ME']:+.3f} | "
-            f"WIN MAE {wi['MAE']:.4f} RMSE {wi['RMSE']:.4f} F1 {wi['F1_ext']:.3f} "
-            f"Wink {wi['Winkler']:.3f} ({secs:.1f}s)",
+            f"  [{idx + 1}/{len(experiments)}] {name:22s} | "
+            f"ALL MAE {fy['MAE']:.4f} RMSE {fy['RMSE']:.4f} F1 {fy['F1_ext']:.3f} Wink {fy['Winkler']:.3f} eveME {row_fy['eve_ME']:+.3f} | "
+            f"JF MAE {jf['MAE']:.4f} ME {jf['ME']:+.3f} Wink {jf['Winkler']:.3f} | "
+            f"WIN MAE {wi['MAE']:.4f} F1 {wi['F1_ext']:.3f} Wink {wi['Winkler']:.3f} ({secs:.1f}s)",
             flush=True,
         )
 
     df_full = pd.DataFrame(full_rows)
+    df_jf = pd.DataFrame(jf_rows)
     df_winter = pd.DataFrame(winter_rows)
     df_full.to_csv(os.path.join(out_dir, 'scoreboard_full_year.csv'), index=False)
+    df_jf.to_csv(os.path.join(out_dir, 'scoreboard_jan_feb.csv'), index=False)
     df_winter.to_csv(os.path.join(out_dir, 'scoreboard_winter.csv'), index=False)
 
-    # Save best-MAE and best-Winkler OOFs for inspection & plots
     best_mae = df_full.sort_values('MAE').iloc[0]['experiment']
     best_wink = df_full.sort_values('Winkler').iloc[0]['experiment']
-    oofs[best_mae].to_csv(os.path.join(out_dir, f'oof_{best_mae}.csv'), index=False)
-    if best_wink != best_mae:
-        oofs[best_wink].to_csv(os.path.join(out_dir, f'oof_{best_wink}.csv'), index=False)
+    for nm in dict.fromkeys([best_mae, best_wink, '09_r3_hybrid_oof_q']):
+        oofs[nm].to_csv(os.path.join(out_dir, f'oof_{nm}.csv'), index=False)
 
-    # Step G: CQR calibration ablation on best overall model
+    # CQR calibration ablation on both best-MAE and 09_r3_hybrid_oof_q
     cqr_modes = ['raw', 'sym_horizon', 'asym_horizon', 'asym_regime', 'asym_horizon_winter', 'rolling_asym']
     cqr_rows = []
-    for mode in cqr_modes:
-        cal_oof = intervals.cross_fit_cqr(oofs[best_mae], mode=mode, n_blocks=5, alpha=C.PI_ALPHA)
-        rep = metrics.dual_report(cal_oof, alpha=C.PI_ALPHA)
-        cqr_rows.append({
-            'cqr_mode': mode,
-            'ALL_Wink': rep['full_year']['Winkler'],
-            'ALL_Wink_d1': rep['full_year']['Winkler_d1'],
-            'ALL_Wink_d2': rep['full_year']['Winkler_d2'],
-            'ALL_cov': rep['full_year']['coverage'],
-            'ALL_miss_lo': rep['full_year']['miss_lo'],
-            'ALL_miss_hi': rep['full_year']['miss_hi'],
-            'ALL_width': rep['full_year']['PI_width'],
-            'WIN_Wink': rep['winter']['Winkler'],
-            'WIN_cov': rep['winter']['coverage'],
-            'WIN_width': rep['winter']['PI_width'],
-        })
+    for target_nm in dict.fromkeys([best_mae, '09_r3_hybrid_oof_q']):
+        for mode in cqr_modes:
+            cal_oof = intervals.cross_fit_cqr(oofs[target_nm], mode=mode, n_blocks=5, alpha=C.PI_ALPHA)
+            rep = metrics.dual_report(cal_oof, alpha=C.PI_ALPHA)
+            cqr_rows.append({
+                'model': target_nm,
+                'cqr_mode': mode,
+                'ALL_Wink': rep['full_year']['Winkler'],
+                'ALL_cov': rep['full_year']['coverage'],
+                'ALL_width': rep['full_year']['PI_width'],
+                'JF_Wink': rep['jan_feb']['Winkler'],
+                'JF_cov': rep['jan_feb']['coverage'],
+                'WIN_Wink': rep['winter']['Winkler'],
+                'WIN_cov': rep['winter']['coverage'],
+            })
     df_cqr = pd.DataFrame(cqr_rows)
     df_cqr.to_csv(os.path.join(out_dir, 'cqr_ablation.csv'), index=False)
 
     with pd.option_context('display.width', 240, 'display.max_columns', 25):
-        print(f"\n=== FULL-YEAR 52-WINDOW ROLLING CV ({len(origins) * 48} hours) ===")
+        print(f"\n=== 1. FULL-YEAR 52-WINDOW ROLLING CV ({len(origins) * 48} hours) ===")
         print(df_full.round(4).to_string(index=False))
-        print(f"\n=== WINTER-MATCHED SUBSET (Weeks 53-62 & 96-104) ===")
+        print(f"\n=== 2. EXACT MID-JAN TO MID-FEB TARGET SEASON (Weeks 53-57 & 103-104) ===")
+        print(df_jf.round(4).to_string(index=False))
+        print(f"\n=== 3. EXTENDED WINTER SUBSET (Weeks 53-60 & 98-104) ===")
         print(df_winter.round(4).to_string(index=False))
-        print(f"\n=== CQR CALIBRATION ABLATION ON [{best_mae}] ===")
+        print(f"\n=== 4. CQR CALIBRATION ABLATION ===")
         print(df_cqr.round(4).to_string(index=False))
 
     print(f"\nAll outputs saved to {out_dir}/  (total {(time.time() - t_start) / 60:.1f} min)")

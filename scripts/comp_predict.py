@@ -16,23 +16,20 @@ import pandas as pd
 
 from comp import config as C
 from comp import cv, data, features as F, intervals, submit
-from comp.models import UnifiedForecaster
+from comp.models import CAISOForecaster
 
 
-def make_production_model(family='blend', use_fuel_hat=True, arch_mode='reconciled',
-                          interval_mode='regime_resid_q'):
-    fcols = C.CORE_FEATURES_R2_WITH_FUELHAT if use_fuel_hat else C.CORE_FEATURES_R2_NO_FUELHAT
-    dcols = C.DAILY_LEVEL_FEATURES_WITH_FUELHAT if use_fuel_hat else C.DAILY_LEVEL_FEATURES_NO_FUELHAT
-    return UnifiedForecaster(
-        feature_cols=fcols,
-        daily_cols=dcols,
-        use_fuel_hat=use_fuel_hat,
-        family=family,
-        arch_mode=arch_mode,
-        reconcile_weight=0.35,
-        point_loss='huber',
-        huber_delta=1.0,
+def make_production_model(target_mode='hybrid', regime_split=False, half_life_days=180,
+                          reconcile_weight=0.25, interval_mode='oof_point_resid_q'):
+    return CAISOForecaster(
+        feature_cols=C.CORE_FEATURES_R3,
+        target_mode=target_mode,
+        hybrid_delta_weight=0.5,
+        regime_split=regime_split,
+        huber_delta=1.8,
         monotone=True,
+        half_life_days=half_life_days,
+        reconcile_weight=reconcile_weight,
         interval_mode=interval_mode,
         threads=1,
     )
@@ -43,12 +40,12 @@ def main():
     ap.add_argument('--train', default=C.TRAIN_CSV)
     ap.add_argument('--test', default=C.TEST_CSV)
     ap.add_argument('--out', default=os.path.join(C.RUN_ROOT, 'submission.csv'))
-    ap.add_argument('--family', default='blend', choices=('lgbm', 'catboost', 'blend'))
-    ap.add_argument('--arch', default='reconciled',
-                    choices=('hourly', 'reconciled', 'orthogonal', 'regime_resid'))
-    ap.add_argument('--interval-mode', default='regime_resid_q',
+    ap.add_argument('--target-mode', default='hybrid', choices=('raw', 'delta7d', 'hybrid'))
+    ap.add_argument('--regime-split', action='store_true')
+    ap.add_argument('--half-life', type=float, default=180.0)
+    ap.add_argument('--reconcile-weight', type=float, default=0.25)
+    ap.add_argument('--interval-mode', default='oof_point_resid_q',
                     choices=('regime_resid_q', 'oof_point_resid_q'))
-    ap.add_argument('--no-fuel-hat', action='store_true')
     ap.add_argument('--cqr-mode', default='sym_horizon',
                     choices=('raw', 'sym_horizon', 'asym_horizon', 'asym_regime',
                              'asym_horizon_winter', 'rolling_asym'))
@@ -58,14 +55,15 @@ def main():
     if not os.path.exists(args.test):
         raise SystemExit(f"Test CSV not found: {args.test}")
 
-    use_fh = not args.no_fuel_hat
-    fcols = C.CORE_FEATURES_R2_WITH_FUELHAT if use_fh else C.CORE_FEATURES_R2_NO_FUELHAT
-    dcols = C.DAILY_LEVEL_FEATURES_WITH_FUELHAT if use_fh else C.DAILY_LEVEL_FEATURES_NO_FUELHAT
+    fcols = C.CORE_FEATURES_R3
+    dcols = C.DAILY_LEVEL_FEATURES if args.reconcile_weight > 0 else ()
 
     df, n_train, stats = data.load(train_csv=args.train, test_csv=args.test, clean_solar=True)
     print(f"Loaded train ({n_train} h) + test (48 h) | solar cleaning: {stats}")
 
-    factory = lambda: make_production_model(args.family, use_fh, args.arch, args.interval_mode)
+    factory = lambda: make_production_model(
+        args.target_mode, args.regime_split, args.half_life, args.reconcile_weight, args.interval_mode
+    )
 
     # Step 1: Fit CQR calibrator strictly on historical Rolling Origin OOF
     df_tr_only = df.iloc[:n_train].copy()
@@ -75,7 +73,8 @@ def main():
     )
     print(f"Rolling CV ({secs:.1f}s) | ALL MAE={rep['full_year']['MAE']:.4f} "
           f"RMSE={rep['full_year']['RMSE']:.4f} F1={rep['full_year']['F1_ext']:.3f} "
-          f"Wink={rep['full_year']['Winkler']:.3f} cov={rep['full_year']['coverage']:.3f}")
+          f"Wink={rep['full_year']['Winkler']:.3f} cov={rep['full_year']['coverage']:.3f} | "
+          f"JF MAE={rep['jan_feb']['MAE']:.4f} Wink={rep['jan_feb']['Winkler']:.3f}")
 
     cal_df = oof_cal
     if args.cqr_mode == 'rolling_asym':
