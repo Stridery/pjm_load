@@ -36,7 +36,7 @@ def _fit_lgbm(X_tr, y_tr, X_va, y_va, X_full, y_full,
     p['n_jobs'] = threads
     if alpha_param is not None:
         p['alpha'] = alpha_param
-    if monotone is not None and objective != 'quantile':
+    if monotone is not None and objective not in ('quantile', 'regression_l1', 'mae', 'l1'):
         p['monotone_constraints'] = monotone
 
     m_es = lgb.LGBMRegressor(**p)
