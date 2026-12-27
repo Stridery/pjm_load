@@ -39,3 +39,6 @@ condor/train.run.dag
 .venv.old.*
 .venv.stale.*
 web/*.bak
+
+# Competition package (comp/): weights, metrics and submissions are run artifacts.
+/comp/runs/
