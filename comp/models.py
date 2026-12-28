@@ -1,36 +1,33 @@
-"""Phase-2 Heterogeneous Model Families on the Locked Phase-1 Golden Skeleton.
+"""Phase-3 Final Locking Models: Conservative Heterogeneous 3-Tree + Pure Forward OOF Intervals.
 
-Every family implements the EXACT same interface:
-    fit_oof_and_refit(tr_df) -> self   (populates `self.oof_pred` on tr_df via 48h-purged 5-block CV
-                                        AND refits the final production model on 100% of tr_df!)
-    predict(df) -> 1D array (len(df),)
-
-5 Distinct Model Paradigms:
-  1. `LGBMGold`        : Leaf-wise GBDT (Huber 1.8, monotone constraints)
-  2. `XGBGold`         : Depth-wise GBDT (pseudo-Huber 1.8, monotone constraints)
-  3. `CB6Gold`         : Symmetric oblivious-tree GBDT (depth 6, RMSE, fast CPU)
-  4. `Smooth24hMLP`    : Non-tree JOINT 24-hour multi-output Residual MLP (1 row = 1 day -> 24h
-                         vector in one forward pass, predicting smooth deviation over lmp_7d_same_hr)
-  5. `SmoothHourlyMLP` : Non-tree smooth continuous MLP on standardized 42-col hourly panel
-
-Plus:
-  - `LeanResidualQuantileHead`: 5-block bagged Q05/Q95 quantile trees on the decoupled 20-col
-    uncertainty feature set (optionally augmented with ensemble disagreement `ens_std`!).
+Key principles locked by Rounds 1-7 single-factor statistical screening:
+  1. Conservative tree regularization (`LGBM_CONS 20/40/10`, `XGB_CONS`, `CB6_CONS`) eliminates
+     winter overfitting (proven 7/7 win over higher-capacity trees in Jan-Feb).
+  2. Strictly Forward Expanding 4-Fold CV (`45->59%`, `59->73%`, `73->86%`, `86->100%`) yields
+     forward-calibrated tree counts AND true forward OOF residuals for the decoupled 20-col
+     residual quantile head (fixing bidirectional 5-block residual distortion).
+  3. Weekday/Weekend-matched 14-day periodic anchor branch (`LGBMForward(target_mode='wdtype14d')`)
+     provides orthogonal low-correlation diversity (`err_corr=0.747`), doubling Jan-Feb Extreme F1
+     and cutting Winter MAE across all 4 evaluation windows.
 """
 
 import warnings
 import numpy as np
-from sklearn.neural_network import MLPRegressor
-from sklearn.preprocessing import RobustScaler, StandardScaler
 
 from comp import config as C
+from comp import intervals
 
 warnings.filterwarnings('ignore', message=".*eval_set.*deprecated.*")
-warnings.filterwarnings('ignore', category=UserWarning, module='sklearn')
 
 
-def _monotone_vec(feature_cols):
-    return [C.MONOTONE_MAP_RAW.get(c, 0) for c in feature_cols]
+def _monotone_vec(feature_cols, target_mode='raw'):
+    vec = []
+    for c in feature_cols:
+        if target_mode != 'raw' and c == 'lmp_lag_min':
+            vec.append(0)
+        else:
+            vec.append(C.MONOTONE_MAP_RAW.get(c, 0))
+    return vec
 
 
 def _purged_5block_splits(n, n_blocks=5, purge_h=48):
@@ -46,74 +43,132 @@ def _purged_5block_splits(n, n_blocks=5, purge_h=48):
     return splits
 
 
-class LGBMGold:
-    """Locked Phase-1 Golden LightGBM: 5-block purged OOF + median best_n 100% refit."""
+def _forward_expanding_splits(n, starts=(0.45, 0.59, 0.73, 0.86), ends=(0.59, 0.73, 0.86, 1.00)):
+    """Strictly causal forward expanding folds covering the second 55% of training history."""
+    splits = []
+    for s, e in zip(starts, ends):
+        i_s, i_e = int(round(n * s)), int(round(n * e))
+        if i_e > i_s + 48 and i_s > 480:
+            splits.append((np.arange(0, i_s), np.arange(i_s, i_e)))
+    return splits
 
-    def __init__(self, feature_cols=None, threads=1):
-        self.feature_cols = list(feature_cols or C.FEATURES_GOLD)
+
+def _season_cos_weights(tr_df, ref_t, amp=0.30):
+    doy_tr = (tr_df['t'].to_numpy(dtype='float64') / 24.0) % 365.25
+    doy_te = float((ref_t / 24.0) % 365.25)
+    return 1.0 + amp * np.cos(2.0 * np.pi * (doy_tr - doy_te) / 365.25)
+
+
+def _forward_final_n(iters, min_n=60):
+    return max(int(round((0.5 * float(np.median(iters)) + 0.5 * iters[-1]) * 1.05)), min_n)
+
+
+class LGBMForward:
+    """Conservative Leaf-wise LightGBM (Huber 1.8, monotone) with pure forward calibration."""
+
+    def __init__(self, feature_cols=None, target_mode='raw', es_mode='expand4',
+                 cos_amp=0.0, threads=1):
+        self.feature_cols = list(feature_cols or C.FEATURES_F50)
+        self.target_mode = target_mode      # 'raw' | 'wdtype14d'
+        self.es_mode = es_mode              # 'expand4' | 'es88'
+        self.cos_amp = float(cos_amp)
         self.threads = threads
 
-    def fit_oof_and_refit(self, tr_df):
+    def _anchor(self, df):
+        if self.target_mode == 'wdtype14d':
+            return df['lmp_14d_wdtype_hr_mean'].to_numpy(dtype='float64')
+        return np.zeros(len(df), dtype='float64')
+
+    def fit_oof_and_refit(self, tr_df, ref_t=None):
         import lightgbm as lgb
         X = tr_df[self.feature_cols].to_numpy(dtype='float32')
-        y = tr_df['lmp'].to_numpy(dtype='float64')
+        anchor = self._anchor(tr_df)
+        y = tr_df['lmp'].to_numpy(dtype='float64') - anchor
         n = len(y)
 
-        p = dict(C.LGBM_GOLD)
+        sw = None
+        if self.cos_amp > 0.0:
+            t_target = float(tr_df['t'].iloc[-1] + 24) if ref_t is None else float(ref_t)
+            sw = _season_cos_weights(tr_df, t_target, amp=self.cos_amp)
+
+        p = dict(C.LGBM_CONS)
         p['objective'] = 'huber'
         p['alpha'] = 1.8
         p['n_jobs'] = self.threads
-        p['monotone_constraints'] = _monotone_vec(self.feature_cols)
+        p['monotone_constraints'] = _monotone_vec(self.feature_cols, self.target_mode)
 
         oof = np.full(n, np.nan, dtype='float64')
-        best_iters = []
-        for tr_idx, va_idx in _purged_5block_splits(n):
-            m = lgb.LGBMRegressor(**p)
-            m.fit(X[tr_idx], y[tr_idx], eval_set=[(X[va_idx], y[va_idx])],
-                  callbacks=[lgb.early_stopping(stopping_rounds=50, verbose=False)])
-            oof[va_idx] = m.predict(X[va_idx]).astype('float64')
-            best_iters.append(int(getattr(m, 'best_iteration_', 200) or 200))
+        if self.es_mode == 'es88':
+            sp = int(n * 0.88)
+            m_es = lgb.LGBMRegressor(**p)
+            if sw is not None:
+                m_es.fit(X[:sp], y[:sp], sample_weight=sw[:sp],
+                         eval_set=[(X[sp:], y[sp:])], eval_sample_weight=[sw[sp:]],
+                         callbacks=[lgb.early_stopping(50, verbose=False)])
+            else:
+                m_es.fit(X[:sp], y[:sp], eval_set=[(X[sp:], y[sp:])],
+                         callbacks=[lgb.early_stopping(50, verbose=False)])
+            oof[sp:] = anchor[sp:] + m_es.predict(X[sp:]).astype('float64')
+            best_n = max(int(getattr(m_es, 'best_iteration_', 180) or 180), 50)
+            final_n = int(round(best_n * 1.05))
+        else:
+            iters = []
+            for ti, vi in _forward_expanding_splits(n):
+                m = lgb.LGBMRegressor(**p)
+                if sw is not None:
+                    m.fit(X[ti], y[ti], sample_weight=sw[ti],
+                          eval_set=[(X[vi], y[vi])], eval_sample_weight=[sw[vi]],
+                          callbacks=[lgb.early_stopping(50, verbose=False)])
+                else:
+                    m.fit(X[ti], y[ti], eval_set=[(X[vi], y[vi])],
+                          callbacks=[lgb.early_stopping(50, verbose=False)])
+                oof[vi] = anchor[vi] + m.predict(X[vi]).astype('float64')
+                iters.append(int(getattr(m, 'best_iteration_', 180) or 180))
+            final_n = _forward_final_n(iters, min_n=60)
 
         self.oof_pred = oof
-        final_n = max(int(round(float(np.median(best_iters)) * 1.15)), 80)
-        p_full = {**p, 'n_estimators': final_n}
-        self.model = lgb.LGBMRegressor(**p_full).fit(X, y)
+        m_full = lgb.LGBMRegressor(**{**p, 'n_estimators': final_n})
+        if sw is not None:
+            m_full.fit(X, y, sample_weight=sw)
+        else:
+            m_full.fit(X, y)
+        self.model = m_full
         return self
 
     def predict(self, df):
         X = df[self.feature_cols].to_numpy(dtype='float32')
-        return self.model.predict(X).astype('float64')
+        return self._anchor(df) + self.model.predict(X).astype('float64')
 
 
-class XGBGold:
-    """Depth-wise XGBoost (pseudo-Huber 1.8, monotone): 5-block OOF + median best_n 100% refit."""
+class XGBForward:
+    """Conservative Depth-wise XGBoost (pseudo-Huber 1.8, monotone) with forward expanding OOF."""
 
     def __init__(self, feature_cols=None, threads=1):
-        self.feature_cols = list(feature_cols or C.FEATURES_GOLD)
+        self.feature_cols = list(feature_cols or C.FEATURES_F50)
         self.threads = threads
 
-    def fit_oof_and_refit(self, tr_df):
+    def fit_oof_and_refit(self, tr_df, ref_t=None):
         import xgboost as xgb
         X = tr_df[self.feature_cols].to_numpy(dtype='float32')
         y = tr_df['lmp'].to_numpy(dtype='float64')
         n = len(y)
 
-        p = dict(C.XGB_GOLD)
+        p = dict(C.XGB_CONS)
         p['objective'] = 'reg:pseudohubererror'
         p['huber_slope'] = 1.8
         p['n_jobs'] = self.threads
-        p['monotone_constraints'] = tuple(_monotone_vec(self.feature_cols))
+        p['monotone_constraints'] = tuple(_monotone_vec(self.feature_cols, 'raw'))
 
         oof = np.full(n, np.nan, dtype='float64')
-        best_iters = []
-        for tr_idx, va_idx in _purged_5block_splits(n):
+        iters = []
+        for ti, vi in _forward_expanding_splits(n):
             m = xgb.XGBRegressor(**{**p, 'early_stopping_rounds': 50})
-            m.fit(X[tr_idx], y[tr_idx], eval_set=[(X[va_idx], y[va_idx])], verbose=False)
-            oof[va_idx] = m.predict(X[va_idx]).astype('float64')
-            best_iters.append(int(getattr(m, 'best_iteration', 200) or 200) + 1)
+            m.fit(X[ti], y[ti], eval_set=[(X[vi], y[vi])], verbose=False)
+            oof[vi] = m.predict(X[vi]).astype('float64')
+            iters.append(int(getattr(m, 'best_iteration', 180) or 180) + 1)
 
         self.oof_pred = oof
-        final_n = max(int(round(float(np.median(best_iters)) * 1.15)), 80)
+        final_n = _forward_final_n(iters, min_n=60)
         self.model = xgb.XGBRegressor(**{**p, 'n_estimators': final_n}).fit(X, y, verbose=False)
         return self
 
@@ -122,34 +177,34 @@ class XGBGold:
         return self.model.predict(X).astype('float64')
 
 
-class CB6Gold:
-    """Fast symmetric oblivious-tree CatBoost (depth 6, RMSE): 5-block OOF + 100% refit."""
+class CB6Forward:
+    """Conservative Symmetric Oblivious-Tree CatBoost (depth 6, RMSE) with forward expanding OOF."""
 
     def __init__(self, feature_cols=None, threads=1):
-        self.feature_cols = list(feature_cols or C.FEATURES_GOLD)
+        self.feature_cols = list(feature_cols or C.FEATURES_F50)
         self.threads = threads
 
-    def fit_oof_and_refit(self, tr_df):
+    def fit_oof_and_refit(self, tr_df, ref_t=None):
         from catboost import CatBoostRegressor, Pool
         X = tr_df[self.feature_cols].to_numpy(dtype='float32')
         y = tr_df['lmp'].to_numpy(dtype='float64')
         n = len(y)
 
-        p = dict(C.CB6_GOLD)
+        p = dict(C.CB6_CONS)
         p['loss_function'] = 'RMSE'
         p['thread_count'] = self.threads
 
         oof = np.full(n, np.nan, dtype='float64')
-        best_iters = []
-        for tr_idx, va_idx in _purged_5block_splits(n):
+        iters = []
+        for ti, vi in _forward_expanding_splits(n):
             m = CatBoostRegressor(**p)
-            m.fit(Pool(X[tr_idx], y[tr_idx]), eval_set=Pool(X[va_idx], y[va_idx]),
+            m.fit(Pool(X[ti], y[ti]), eval_set=Pool(X[vi], y[vi]),
                   early_stopping_rounds=50, verbose=False)
-            oof[va_idx] = m.predict(X[va_idx]).astype('float64')
-            best_iters.append(int(m.get_best_iteration() or 200) + 1)
+            oof[vi] = m.predict(X[vi]).astype('float64')
+            iters.append(int(m.get_best_iteration() or 180) + 1)
 
         self.oof_pred = oof
-        final_n = max(int(round(float(np.median(best_iters)) * 1.15)), 80)
+        final_n = _forward_final_n(iters, min_n=60)
         self.model = CatBoostRegressor(**{**p, 'iterations': final_n}).fit(Pool(X, y), verbose=False)
         return self
 
@@ -158,166 +213,39 @@ class CB6Gold:
         return self.model.predict(X).astype('float64')
 
 
-class Smooth24hMLP:
-    """Non-Tree Joint 24-Hour Multi-Output Residual MLP (1 row = 1 full day -> 24h vector).
+class Regime3LGBMForward:
+    """3-Regime Specialist LightGBM (Overnight / Midday / Evening) with conservative es88 refit."""
 
-    Sees all 24 hours of target-day known load/solar/net*fuel + all 24 hours of Day-0 LMP &
-    7d-mean LMP simultaneously, predicting smooth residual `lmp[0..23] - lmp_7d_same_hr[0..23]`.
-    Trained with 2-seed ensemble & soft tail damping on training residuals so Year-1 summer +40
-    spikes do not corrupt smooth winter gradients.
-    """
+    def __init__(self, feature_cols=None, threads=1):
+        self.feature_cols = list(feature_cols or C.FEATURES_F50)
+        self.threads = threads
 
-    def __init__(self, seeds=(42, 102)):
-        self.seeds = tuple(seeds)
-
-    def _build_day_matrix(self, df):
-        """Convert hourly rows (full days of 24h) into (n_days, D) features + (n_days, 24) base."""
-        # Group strictly by complete 24-hour days
-        counts = df.groupby('day_idx')['hour'].count()
-        full_days = counts[counts == C.DAY_HOURS].index.to_numpy(dtype='int64')
-        sub = df[df['day_idx'].isin(full_days)].sort_values(['day_idx', 'hour'])
-        n_d = len(full_days)
-
-        def mat(col):
-            return sub[col].to_numpy(dtype='float64').reshape(n_d, C.DAY_HOURS)
-
-        ll = mat('load_local')
-        ls = mat('load_system')
-        ss = mat('solar_system')
-        nxf = mat('net_scaled_x_fuel')
-        sp = mat('solar_pen_sys')
-        curt = mat('curtail_hinge')
-        lmp_d0 = mat('lmp_lag_min')
-        lmp_7d = mat('lmp_7d_same_hr_mean')
-
-        # Scalar daily context (column 0 of each day)
-        scalars = np.column_stack([
-            mat('fuel_lag')[:, 0],
-            mat('is_weekend')[:, 0],
-            mat('woy_sin')[:, 0],
-            mat('woy_cos')[:, 0],
-            mat('exog_resid_7d_mean')[:, 0],
-            mat('other_day_eve_net')[:, 0],
-            mat('lmp_cutoff_h23')[:, 0],
-        ])
-        X_day = np.hstack([ll, ls, ss, nxf, sp, curt, lmp_d0 - lmp_7d, scalars])
-        return full_days, X_day, lmp_7d, sub
-
-    def _fit_mlp_pair(self, X_tr, Y_tr):
-        sc = RobustScaler().fit(X_tr)
-        Xs = np.clip(sc.transform(X_tr), -8.0, 8.0)
-        # Soft-damp only extreme >4 residuals in MSE training (leaves normal [-4,+4] untouched!)
-        Y_soft = np.where(
-            np.abs(Y_tr) > 4.0,
-            np.sign(Y_tr) * (4.0 + np.log1p(np.maximum(np.abs(Y_tr) - 4.0, 0.0))),
-            Y_tr,
-        )
-        nets = []
-        for s in self.seeds:
-            net = MLPRegressor(
-                hidden_layer_sizes=(128, 64),
-                activation='relu',
-                alpha=3.0,
-                batch_size=32,
-                learning_rate_init=2e-3,
-                max_iter=200,
-                early_stopping=True,
-                validation_fraction=0.15,
-                n_iter_no_change=15,
-                random_state=s,
-            )
-            net.fit(Xs, Y_soft)
-            nets.append(net)
-        return sc, nets
-
-    def _predict_mlp_pair(self, sc, nets, X):
-        Xs = np.clip(sc.transform(X), -8.0, 8.0)
-        return np.mean([net.predict(Xs) for net in nets], axis=0)
-
-    def fit_oof_and_refit(self, tr_df):
-        full_days, X_day, base_7d, sub = self._build_day_matrix(tr_df)
-        Y_day = sub['lmp'].to_numpy(dtype='float64').reshape(len(full_days), C.DAY_HOURS)
-        Y_res = Y_day - base_7d
-        n_d = len(full_days)
-
-        # 5-block purged OOF (2-day purge = 48h)
-        oof_day = np.full((n_d, C.DAY_HOURS), np.nan, dtype='float64')
-        for tr_idx, va_idx in _purged_5block_splits(n_d, n_blocks=5, purge_h=2):
-            sc, nets = self._fit_mlp_pair(X_day[tr_idx], Y_res[tr_idx])
-            oof_day[va_idx] = base_7d[va_idx] + self._predict_mlp_pair(sc, nets, X_day[va_idx])
-
-        # Map day-level OOF back onto tr_df index order
-        oof_series = dict(zip(sub['t'].to_numpy(dtype='int64'), oof_day.ravel()))
-        self.oof_pred = np.array([oof_series.get(int(t), np.nan) for t in tr_df['t'].to_numpy()], dtype='float64')
-        # Fill any partial-day leading rows with lmp_7d_same_hr_mean fallback
-        miss = ~np.isfinite(self.oof_pred)
-        if miss.any():
-            self.oof_pred[miss] = tr_df['lmp_7d_same_hr_mean'].to_numpy(dtype='float64')[miss]
-
-        # Final 100% refit
-        self.sc, self.nets = self._fit_mlp_pair(X_day, Y_res)
-        return self
-
-    def predict(self, df):
-        full_days, X_day, base_7d, sub = self._build_day_matrix(df)
-        pred_day = base_7d + self._predict_mlp_pair(self.sc, self.nets, X_day)
-        pred_map = dict(zip(sub['t'].to_numpy(dtype='int64'), pred_day.ravel()))
-        return np.array([pred_map[int(t)] for t in df['t'].to_numpy()], dtype='float64')
-
-
-class SmoothHourlyMLP:
-    """Non-Tree Smooth Continuous Hourly MLP on standardized 42-col `FEATURES_GOLD` (~12k rows)."""
-
-    def __init__(self, feature_cols=None, seeds=(42, 102)):
-        self.feature_cols = list(feature_cols or C.FEATURES_GOLD)
-        self.seeds = tuple(seeds)
-
-    def _fit_pair(self, X_tr, y_tr):
-        sc = RobustScaler().fit(X_tr)
-        Xs = np.clip(sc.transform(X_tr), -8.0, 8.0)
-        y_soft = np.where(y_tr > 7.0, 7.0 + np.log1p(np.maximum(y_tr - 7.0, 0.0)), y_tr)
-        nets = []
-        for s in self.seeds:
-            net = MLPRegressor(
-                hidden_layer_sizes=(128, 64),
-                activation='relu',
-                alpha=1.0,
-                batch_size=128,
-                learning_rate_init=2e-3,
-                max_iter=120,
-                early_stopping=True,
-                validation_fraction=0.12,
-                n_iter_no_change=12,
-                random_state=s,
-            )
-            net.fit(Xs, y_soft)
-            nets.append(net)
-        return sc, nets
-
-    def _predict_pair(self, sc, nets, X):
-        Xs = np.clip(sc.transform(X), -8.0, 8.0)
-        return np.mean([net.predict(Xs) for net in nets], axis=0)
-
-    def fit_oof_and_refit(self, tr_df):
-        X = tr_df[self.feature_cols].to_numpy(dtype='float64')
-        y = tr_df['lmp'].to_numpy(dtype='float64')
-        n = len(y)
-
-        oof = np.full(n, np.nan, dtype='float64')
-        for tr_idx, va_idx in _purged_5block_splits(n):
-            sc, nets = self._fit_pair(X[tr_idx], y[tr_idx])
-            oof[va_idx] = self._predict_pair(sc, nets, X[va_idx])
+    def fit_oof_and_refit(self, tr_df, ref_t=None):
+        reg_tr = intervals.hour_to_regime(tr_df['hour'].to_numpy())
+        self.reg_models = {}
+        oof = np.full(len(tr_df), np.nan, dtype='float64')
+        for r_id in (0, 1, 2):
+            mask = (reg_tr == r_id)
+            sub = tr_df.iloc[np.where(mask)[0]]
+            m = LGBMForward(self.feature_cols, target_mode='raw', es_mode='es88',
+                            threads=self.threads).fit_oof_and_refit(sub)
+            self.reg_models[r_id] = m
+            oof[mask] = m.oof_pred
         self.oof_pred = oof
-        self.sc, self.nets = self._fit_pair(X, y)
         return self
 
     def predict(self, df):
-        X = df[self.feature_cols].to_numpy(dtype='float64')
-        return self._predict_pair(self.sc, self.nets, X)
+        reg = intervals.hour_to_regime(df['hour'].to_numpy())
+        out = np.empty(len(df), dtype='float64')
+        for r_id in (0, 1, 2):
+            mask = (reg == r_id)
+            if mask.any():
+                out[mask] = self.reg_models[r_id].predict(df.iloc[np.where(mask)[0]])
+        return out
 
 
 class LeanResidualQuantileHead:
-    """5-Block Bagged Q05/Q95 quantile trees on decoupled 20-col uncertainty features (+ optional ens_std)."""
+    """5-Block Bagged Q05/Q95 quantile trees on strictly forward OOF residuals (20 cols + optional ens_std)."""
 
     def __init__(self, quantile_cols=None, threads=1):
         self.quantile_cols = list(quantile_cols or C.QUANTILE_FEATURES_LEAN)
@@ -331,9 +259,17 @@ class LeanResidualQuantileHead:
 
     def fit(self, tr_df, r_oof, extra_std_tr=None):
         import lightgbm as lgb
-        Xq = self._make_X(tr_df, extra_std_tr)
-        n = len(r_oof)
-        splits = _purged_5block_splits(n)
+        r_oof = np.asarray(r_oof, dtype='float64')
+        valid = np.isfinite(r_oof)
+        if extra_std_tr is not None:
+            extra_std_tr = np.asarray(extra_std_tr, dtype='float64')
+            valid = valid & np.isfinite(extra_std_tr)
+            extra_std_tr = extra_std_tr[valid]
+        sub_df = tr_df.iloc[np.where(valid)[0]]
+        r_sub = r_oof[valid]
+
+        Xq = self._make_X(sub_df, extra_std_tr)
+        splits = _purged_5block_splits(len(r_sub))
         self.q05_bag, self.q95_bag = [], []
 
         for alpha_q, store in ((0.05, self.q05_bag), (0.95, self.q95_bag)):
@@ -341,10 +277,10 @@ class LeanResidualQuantileHead:
             pq['objective'] = 'quantile'
             pq['alpha'] = alpha_q
             pq['n_jobs'] = self.threads
-            for tr_idx, va_idx in splits:
+            for ti, vi in splits:
                 mq = lgb.LGBMRegressor(**pq)
-                mq.fit(Xq[tr_idx], r_oof[tr_idx], eval_set=[(Xq[va_idx], r_oof[va_idx])],
-                       callbacks=[lgb.early_stopping(stopping_rounds=50, verbose=False)])
+                mq.fit(Xq[ti], r_sub[ti], eval_set=[(Xq[vi], r_sub[vi])],
+                       callbacks=[lgb.early_stopping(50, verbose=False)])
                 store.append(mq)
         return self
 
@@ -356,40 +292,45 @@ class LeanResidualQuantileHead:
 
 
 def make_family(name, feature_cols=None, threads=1):
-    """Instantiate one of the 5 Phase-2 model paradigms by name."""
-    fcols = list(feature_cols or C.FEATURES_GOLD)
-    if name == 'lgbm':
-        return LGBMGold(fcols, threads=threads)
-    if name == 'xgb':
-        return XGBGold(fcols, threads=threads)
-    if name == 'cb6':
-        return CB6Gold(fcols, threads=threads)
-    if name == 'mlp_24h':
-        return Smooth24hMLP(seeds=(42, 102))
-    if name == 'mlp_hr':
-        return SmoothHourlyMLP(fcols, seeds=(42, 102))
+    fcols = list(feature_cols or C.FEATURES_F50)
+    if name == 'lgb_raw':
+        return LGBMForward(fcols, target_mode='raw', es_mode='expand4', threads=threads)
+    if name == 'lgb_es88':
+        return LGBMForward(fcols, target_mode='raw', es_mode='es88', threads=threads)
+    if name == 'xgb_raw':
+        return XGBForward(fcols, threads=threads)
+    if name == 'cb6_raw':
+        return CB6Forward(fcols, threads=threads)
+    if name == 'lgb_wd14':
+        return LGBMForward(fcols, target_mode='wdtype14d', es_mode='expand4', threads=threads)
+    if name == 'lgb_reg3':
+        return Regime3LGBMForward(fcols, threads=threads)
+    if name == 'lgb_cosw':
+        return LGBMForward(fcols, target_mode='raw', es_mode='es88', cos_amp=0.30, threads=threads)
     raise ValueError(f"Unknown model family: {name}")
 
 
-class Phase2EnsembleForecaster:
-    """Production wrapper combining selected Phase-2 families + LeanResidualQuantileHead."""
+class FinalEnsembleForecaster:
+    """Production forecaster combining locked Phase-3 families + Forward-OOF Lean Quantile Head."""
 
     def __init__(self, weights=None, feature_cols=None, quantile_cols=None,
-                 use_ens_std=False, threads=1):
-        self.weights = dict(weights or {'lgbm': 0.45, 'xgb': 0.35, 'mlp_hr': 0.20})
+                 use_ens_std=True, threads=1):
+        self.weights = dict(weights or {
+            'lgb_raw': 0.35, 'xgb_raw': 0.25, 'cb6_raw': 0.20, 'lgb_wd14': 0.20,
+        })
         total = sum(self.weights.values())
         self.weights = {k: v / total for k, v in self.weights.items() if v > 0}
-        self.feature_cols = list(feature_cols or C.FEATURES_GOLD)
+        self.feature_cols = list(feature_cols or C.FEATURES_F50)
         self.quantile_cols = list(quantile_cols or C.QUANTILE_FEATURES_LEAN)
         self.use_ens_std = use_ens_std
         self.threads = threads
 
-    def fit(self, tr_df):
+    def fit(self, tr_df, ref_t=None):
         y_tr = tr_df['lmp'].to_numpy(dtype='float64')
         self.models = {}
         oof_parts = {}
         for fam in self.weights:
-            m = make_family(fam, self.feature_cols, threads=self.threads).fit_oof_and_refit(tr_df)
+            m = make_family(fam, self.feature_cols, threads=self.threads).fit_oof_and_refit(tr_df, ref_t=ref_t)
             self.models[fam] = m
             oof_parts[fam] = m.oof_pred
 

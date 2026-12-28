@@ -1,11 +1,16 @@
 """Configuration for the INFORMS ENRE 2026-27 LMP Forecasting Challenge (PG&E & Amperon).
 
 Standalone package configuration (zero imports from, and zero coupling to, src/).
-Phase-2 locked golden feature contract:
-  - FEATURES_GOLD (42 cols)        : F0 (35 cols with 5-block OOF exog_resid) + 7 net-winning
-                                     Day-Ahead SCUC cross-hour / lead / 48h / BESS features.
-  - QUANTILE_FEATURES_LEAN (20 cols): Decoupled uncertainty-only feature set for Q05/Q95
-                                     residual quantile trees (prevents 5%-tail overfitting).
+Phase-3 Final Locking Contract (informed by Rounds 1-7 single-factor significance screening):
+  - Conservative tree regularization (`LGBM_CONS 20/40/10`, `XGB_CONS`, `CB6_CONS`) proven to
+    beat higher-capacity trees 7/7 in Jan-Feb.
+  - Candidate final feature sets:
+      FEATURES_GOLD (42) : 35 base OOF-Ridge physics features + 7 SCUC features
+      FEATURES_F46  (46) : + 4 periodic 7d/14d deltas & weekday/weekend-matched LMP anchor
+      FEATURES_F50  (50) : + 4 BESS daytime-solar & intraday shape features (no fuel momentum)
+      FEATURES_F52  (52) : + 2 fuel momentum features (A/B disambiguated in Stage A)
+  - QUANTILE_FEATURES_LEAN (20 cols) + ensemble disagreement `ens_std` on strictly forward
+    expanding 4-fold OOF residuals.
 """
 
 import os
@@ -41,7 +46,7 @@ SOLAR_LOCAL_RATIO = 0.40
 CURTAIL_NET_KINK = 4.0          # below 4.0: solar curtailment regime (51% negative below 3.0)
 SCARCITY_LOAD_KINK = 10.0
 
-# --- Locked Phase-1 Golden Feature Sets -------------------------------------------------------
+# --- Feature Sets -----------------------------------------------------------------------------
 FEATURES_F0 = [
     'lmp_lag_min',
     'lmp_lag_next',
@@ -80,7 +85,6 @@ FEATURES_F0 = [
     'hour_cos',
 ]
 
-# Verified 7 net-winning Day-Ahead SCUC & CAISO BESS features -> 42 total point features
 SCUC_WINNING_FEATURES = [
     'day_ov_net',
     'day_mid_net',
@@ -92,6 +96,30 @@ SCUC_WINNING_FEATURES = [
 ]
 
 FEATURES_GOLD = FEATURES_F0 + SCUC_WINNING_FEATURES
+
+# Round 7 screening winners (periodic 7d/14d anchors & BESS/shape vs fuel momentum)
+NEW_FEAT_7D = [
+    'net_load_delta_7d',
+    'solar_delta_7d',
+    'load_delta_7d',
+    'lmp_14d_wdtype_hr_mean',
+]
+
+NEW_FEAT_BESS = [
+    'day_solar_total',
+    'day_solar_x_eve',
+    'lmp_d0_eve_mid_spread',
+    'lmp_d0_rel_daily',
+]
+
+NEW_FEAT_FUEL_MOM = [
+    'fuel_ratio_30d',
+    'fuel_chg_7d',
+]
+
+FEATURES_F46 = FEATURES_GOLD + NEW_FEAT_7D
+FEATURES_F50 = FEATURES_F46 + NEW_FEAT_BESS
+FEATURES_F52 = FEATURES_F50 + NEW_FEAT_FUEL_MOM
 
 # Decoupled Lean Uncertainty Feature Set (20 cols) for Q05/Q95 residual quantile trees
 QUANTILE_FEATURES_LEAN = [
@@ -126,10 +154,12 @@ MONOTONE_MAP_RAW = {
     'net_scaled_x_fuel': 1,
     'lmp_lag_min': 1,
     'day_eve_net': 1,
+    'net_load_delta_7d': 1,
     'solar_pen_sys': -1,
     'solar_system': -1,
     'curtail_hinge': -1,
     'curtail_hinge_sq': -1,
+    'solar_delta_7d': -1,
 }
 
 # --- Rolling Origin CV Configuration ----------------------------------------------------------
@@ -142,46 +172,51 @@ WINTER_WEEKS = frozenset(list(range(53, 61)) + list(range(98, 105)))
 OVERNIGHT_HOURS = frozenset([0, 1, 2, 3, 4, 5, 22, 23])
 EVENING_HOURS = frozenset([17, 18, 19, 20, 21])
 
-# --- Phase-2 Model Family Hyperparameters -----------------------------------------------------
-LGBM_GOLD = {
+# --- Locked Conservative Heterogeneous 3-Tree Presets (anti-winter-overfit) -------------------
+LGBM_CONS = {
     'n_estimators': 1200,
     'learning_rate': 0.03,
     'max_depth': 5,
-    'num_leaves': 24,
-    'min_child_samples': 32,
+    'num_leaves': 20,
+    'min_child_samples': 40,
     'subsample': 0.8,
     'subsample_freq': 1,
     'colsample_bytree': 0.75,
     'reg_alpha': 0.5,
-    'reg_lambda': 8.0,
+    'reg_lambda': 10.0,
     'random_state': SEED,
     'verbosity': -1,
 }
 
-XGB_GOLD = {
+XGB_CONS = {
     'n_estimators': 1200,
     'learning_rate': 0.03,
     'max_depth': 5,
-    'min_child_weight': 25,
+    'min_child_weight': 35,
     'subsample': 0.8,
     'colsample_bytree': 0.75,
-    'reg_alpha': 0.4,
-    'reg_lambda': 8.0,
+    'reg_alpha': 0.5,
+    'reg_lambda': 10.0,
     'tree_method': 'hist',
     'random_state': SEED,
 }
 
 # Fast symmetric oblivious trees (NO slow monotone_constraints on CPU!)
-CB6_GOLD = {
+CB6_CONS = {
     'iterations': 900,
     'learning_rate': 0.05,
     'depth': 6,
-    'l2_leaf_reg': 8.0,
+    'l2_leaf_reg': 10.0,
     'subsample': 0.8,
     'random_seed': SEED,
     'verbose': False,
     'allow_writing_files': False,
 }
+
+# Backward-compatible aliases
+LGBM_GOLD = LGBM_CONS
+XGB_GOLD = XGB_CONS
+CB6_GOLD = CB6_CONS
 
 # Lean regularization for quantile residual trees (5%-tail stability)
 LGBM_QUANTILE = {
