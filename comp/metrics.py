@@ -121,11 +121,13 @@ def score_oof(oof_df, alpha=C.PI_ALPHA):
 
 
 def dual_report(oof_df, alpha=C.PI_ALPHA):
-    """Return Full-Year, exact Jan-Feb target season, and Extended Winter metric dicts."""
+    """Return Full-Year, Last-70d (old VAL_DAYS=70), exact Jan-Feb, and Extended Winter metrics."""
+    l70_mask = oof_df['origin_week'].isin(C.LAST_70D_WEEKS)
     jf_mask = oof_df['origin_week'].isin(C.JAN_FEB_WEEKS)
     win_mask = oof_df['origin_week'].isin(C.WINTER_WEEKS)
     return {
         'full_year': score_oof(oof_df, alpha=alpha),
+        'last_70d': score_oof(oof_df.loc[l70_mask], alpha=alpha),
         'jan_feb': score_oof(oof_df.loc[jf_mask], alpha=alpha),
         'winter': score_oof(oof_df.loc[win_mask], alpha=alpha),
     }

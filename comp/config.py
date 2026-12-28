@@ -53,7 +53,7 @@ ANCHOR_FEATURES_PIECEWISE = [
     'load_delta_lag',
 ]
 
-# Round-1 champion baseline feature set (35 features)
+# Round-1 baseline feature set (35 features, kept for exact A/B anchor)
 CORE_FEATURES_R1 = [
     'lmp_lag_min',
     'lmp_lag_next',
@@ -92,20 +92,48 @@ CORE_FEATURES_R1 = [
     'hour_cos',
 ]
 
-# Round-3 surgical additions: ONLY the 7 CAISO duck-curve / BESS / 7d-supply-curve-delta features
-R3_CAISO_DELTA_FEATURES = [
-    'net_load_vs_7d',           # exact covariate companion to lmp_7d_same_hr_mean (r=+0.661)
-    'load_vs_7d',               # local load deviation vs past 7d same hour (r=+0.633)
-    'solar_pen_vs_7d',          # solar penetration deviation vs past 7d same hour (r=-0.476)
-    'fuel_delta_7d',            # Day-0 fuel minus past 7d mean fuel (r=+0.294)
-    'lmp_d0_vs_7d',             # Day-0 same-hour LMP minus past 7d mean (r=+0.536)
-    'net_load_ramp_3h',         # CAISO 3h net-load ramp (winter morning Hr 6-8 + sunset Hr 16-19)
-    'daily_net_load_range',     # daily max - min net load (BESS midday-to-evening arbitrage spread)
+# Round-4 high-signal additions discovered directly in OOF residuals:
+#   1. Per-hour causal adaptive local-detrending state wave (r = +0.180, p < 1e-19!)
+#   2. Day-Ahead SCUC cross-hour block coupling & forward leads (day_eve_net r = +0.160, p < 1e-7!)
+#   3. 48h two-day SCUC coupling + Day-0 neighboring hours & block LMP profile
+#   4. 7d supply-curve covariate deltas + CAISO 3h net-load ramp & BESS spread
+R4_ADDED_FEATURES = [
+    # Per-hour causal adaptive local-level state wave (24 separate per-hour Ridge EWMAs)
+    'exog_hr_lag',
+    'exog_hr_ewm3d',
+    'exog_hr_ewm7d',
+    'exog_hr_ewm14d',
+    # Day-Ahead SCUC same-day block profile & forward lead ramps (100% known in 48h test)
+    'day_ov_net',
+    'day_mid_net',
+    'day_eve_net',
+    'day_mid_sol',
+    'day_eve_net_vs_7d',
+    'net_lead1',
+    'net_lead2',
+    'load_lead2',
+    # 48h two-day SCUC coupling (Day+1 sees Day+2; Day+2 sees Day+1)
+    'other_day_eve_net',
+    'other_day_min_net',
+    # Day-0 neighboring hours & diurnal block LMP levels (strictly <= Day 0 hr 23)
+    'lmp_d0_hm1',
+    'lmp_d0_hp1',
+    'lmp_d0_ov_mean',
+    'lmp_d0_mid_mean',
+    'lmp_d0_eve_mean',
+    # CAISO 7d supply-curve deltas + duck-curve ramp + BESS range
+    'net_load_vs_7d',
+    'load_vs_7d',
+    'solar_pen_vs_7d',
+    'fuel_delta_7d',
+    'lmp_d0_vs_7d',
+    'net_load_ramp_3h',
+    'daily_net_load_range',
 ]
 
-CORE_FEATURES_R3 = CORE_FEATURES_R1 + R3_CAISO_DELTA_FEATURES
+CORE_FEATURES_R4 = CORE_FEATURES_R1 + R4_ADDED_FEATURES
 
-# Lean daily-level features for optional daily-mean reconciliation
+# Daily-level reconciliation features
 DAILY_LEVEL_FEATURES = [
     'd_lmp_lag_min',
     'd_lmp_lag_next',
@@ -114,6 +142,7 @@ DAILY_LEVEL_FEATURES = [
     'd_lmp_h23_d0',
     'd_exog_resid_lag',
     'd_exog_resid_7d_mean',
+    'd_exog_hr_ewm7d_mean',
     'fuel_lag',
     'fuel_delta_7d',
     'fuel_vol_7d',
@@ -124,6 +153,9 @@ DAILY_LEVEL_FEATURES = [
     'daily_mean_net_load',
     'daily_min_net_load',
     'daily_net_load_range',
+    'day_eve_net',
+    'day_mid_net',
+    'other_day_eve_net',
     'daily_mean_curtail',
     'daily_mean_scarcity',
     'd_net_x_fuel_lag',
@@ -135,7 +167,7 @@ DAILY_LEVEL_FEATURES = [
     'woy_sin',
 ]
 
-# Physical monotone map for RAW LMP target
+# Physical monotone sign map for RAW and DETRENDED (`y - exog_hr_ewm7d`) targets
 MONOTONE_MAP_RAW = {
     'load_local': 1,
     'load_system': 1,
@@ -143,39 +175,26 @@ MONOTONE_MAP_RAW = {
     'fuel_lag': 1,
     'net_scaled_x_fuel': 1,
     'lmp_lag_min': 1,
+    'day_eve_net': 1,
     'solar_pen_sys': -1,
     'solar_system': -1,
     'curtail_hinge': -1,
     'curtail_hinge_sq': -1,
 }
 
-# Physical monotone map for 7-DAY RESIDUAL target (y = lmp - lmp_7d_same_hr_mean):
-# Only constrain the exact 7-day delta covariates so levels can adjust freely without conflict.
-MONOTONE_MAP_DELTA7D = {
-    'net_load_vs_7d': 1,
-    'load_vs_7d': 1,
-    'fuel_delta_7d': 1,
-    'lmp_d0_vs_7d': 1,
-    'solar_pen_vs_7d': -1,
-}
-
 # --- Rolling Origin CV Configuration ----------------------------------------------------------
 CV_FIRST_WEEK = 53
 CV_LAST_WEEK = 104
-# Exact Mid-Jan to Mid-Feb target season (Week 1 ~= Jan 21 -> Wk 53-57 = Jan 19-Feb 22, Wk 103-104 = Jan 4-17)
-JAN_FEB_WEEKS = frozenset([53, 54, 55, 56, 57, 103, 104])
-# Extended Winter (removes late-March Wk 61-62 spring curtailment & Thanksgiving Wk 96-97)
+LAST_70D_WEEKS = frozenset(range(95, 105))                  # matches old VAL_DAYS=70 (~10 wks)
+JAN_FEB_WEEKS = frozenset([53, 54, 55, 56, 57, 103, 104])   # exact Mid-Jan to Mid-Feb season
 WINTER_WEEKS = frozenset(list(range(53, 61)) + list(range(98, 105)))
 
-# 3 physical diurnal regimes (CAISO):
-#   0 = Overnight [0..5, 22..23] (thermal baseload / fuel-dominated)
-#   1 = Daytime   [6..16]        (morning ramp + midday solar duck-curve / curtailment)
-#   2 = Evening   [17..21]       (sunset ramp + BESS discharge / peak scarcity)
+# 3 physical diurnal regimes (CAISO)
 OVERNIGHT_HOURS = frozenset([0, 1, 2, 3, 4, 5, 22, 23])
 EVENING_HOURS = frozenset([17, 18, 19, 20, 21])
 
-# --- Default Small-Sample Regularized LightGBM Hyperparameters --------------------------------
-LGBM_BASE_PARAMS = {
+# --- Tree Hyperparameter Presets --------------------------------------------------------------
+LGBM_CONSERVATIVE = {
     'n_estimators': 1200,
     'learning_rate': 0.03,
     'max_depth': 5,
@@ -188,4 +207,44 @@ LGBM_BASE_PARAMS = {
     'reg_lambda': 10.0,
     'random_state': SEED,
     'verbosity': -1,
+}
+
+# Higher-capacity preset for 17k rows x 60 SCUC/detrend features
+LGBM_TUNED = {
+    'n_estimators': 1600,
+    'learning_rate': 0.025,
+    'max_depth': 6,
+    'num_leaves': 35,
+    'min_child_samples': 20,
+    'subsample': 0.8,
+    'subsample_freq': 1,
+    'colsample_bytree': 0.70,
+    'reg_alpha': 0.3,
+    'reg_lambda': 5.0,
+    'random_state': SEED,
+    'verbosity': -1,
+}
+
+XGB_TUNED = {
+    'n_estimators': 1600,
+    'learning_rate': 0.025,
+    'max_depth': 5,
+    'min_child_weight': 20,
+    'subsample': 0.8,
+    'colsample_bytree': 0.70,
+    'reg_alpha': 0.3,
+    'reg_lambda': 8.0,
+    'tree_method': 'hist',
+    'random_state': SEED,
+}
+
+CATBOOST_D7 = {
+    'iterations': 1600,
+    'learning_rate': 0.03,
+    'depth': 7,
+    'l2_leaf_reg': 8.0,
+    'subsample': 0.8,
+    'random_seed': SEED,
+    'verbose': False,
+    'allow_writing_files': False,
 }

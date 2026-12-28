@@ -11,24 +11,27 @@ import pathlib as _pathlib
 _sys.path.insert(0, str(_pathlib.Path(__file__).resolve().parent.parent))
 
 import argparse
+import importlib.util
 import os
 import pandas as pd
 
 from comp import config as C
 from comp import cv, data, features as F, intervals, submit
-from comp.models import CAISOForecaster
+from comp.models import EnsembleForecaster
 
 
-def make_production_model(target_mode='hybrid', regime_split=False, half_life_days=180,
-                          reconcile_weight=0.25, interval_mode='oof_point_resid_q'):
-    return CAISOForecaster(
-        feature_cols=C.CORE_FEATURES_R3,
-        target_mode=target_mode,
-        hybrid_delta_weight=0.5,
-        regime_split=regime_split,
-        huber_delta=1.8,
-        monotone=True,
-        half_life_days=half_life_days,
+def make_production_model(reconcile_weight=0.20, interval_mode='oof_point_resid_q'):
+    specs = [
+        (0.35, dict(family='lgbm', target_mode='detrend_ewm7', preset='tuned')),
+        (0.20, dict(family='lgbm', target_mode='raw', preset='tuned')),
+    ]
+    if importlib.util.find_spec('xgboost') is not None:
+        specs.append((0.25, dict(family='xgb', target_mode='detrend_ewm7')))
+    if importlib.util.find_spec('catboost') is not None:
+        specs.append((0.20, dict(family='catboost', target_mode='detrend_ewm7')))
+    return EnsembleForecaster(
+        feature_cols=C.CORE_FEATURES_R4,
+        head_specs=specs,
         reconcile_weight=reconcile_weight,
         interval_mode=interval_mode,
         threads=1,
@@ -40,13 +43,10 @@ def main():
     ap.add_argument('--train', default=C.TRAIN_CSV)
     ap.add_argument('--test', default=C.TEST_CSV)
     ap.add_argument('--out', default=os.path.join(C.RUN_ROOT, 'submission.csv'))
-    ap.add_argument('--target-mode', default='hybrid', choices=('raw', 'delta7d', 'hybrid'))
-    ap.add_argument('--regime-split', action='store_true')
-    ap.add_argument('--half-life', type=float, default=180.0)
-    ap.add_argument('--reconcile-weight', type=float, default=0.25)
+    ap.add_argument('--reconcile-weight', type=float, default=0.20)
     ap.add_argument('--interval-mode', default='oof_point_resid_q',
                     choices=('regime_resid_q', 'oof_point_resid_q'))
-    ap.add_argument('--cqr-mode', default='sym_horizon',
+    ap.add_argument('--cqr-mode', default='asym_regime',
                     choices=('raw', 'sym_horizon', 'asym_horizon', 'asym_regime',
                              'asym_horizon_winter', 'rolling_asym'))
     ap.add_argument('--jobs', type=int, default=None)
@@ -55,15 +55,13 @@ def main():
     if not os.path.exists(args.test):
         raise SystemExit(f"Test CSV not found: {args.test}")
 
-    fcols = C.CORE_FEATURES_R3
+    fcols = C.CORE_FEATURES_R4
     dcols = C.DAILY_LEVEL_FEATURES if args.reconcile_weight > 0 else ()
 
     df, n_train, stats = data.load(train_csv=args.train, test_csv=args.test, clean_solar=True)
     print(f"Loaded train ({n_train} h) + test (48 h) | solar cleaning: {stats}")
 
-    factory = lambda: make_production_model(
-        args.target_mode, args.regime_split, args.half_life, args.reconcile_weight, args.interval_mode
-    )
+    factory = lambda: make_production_model(args.reconcile_weight, args.interval_mode)
 
     # Step 1: Fit CQR calibrator strictly on historical Rolling Origin OOF
     df_tr_only = df.iloc[:n_train].copy()
@@ -74,7 +72,7 @@ def main():
     print(f"Rolling CV ({secs:.1f}s) | ALL MAE={rep['full_year']['MAE']:.4f} "
           f"RMSE={rep['full_year']['RMSE']:.4f} F1={rep['full_year']['F1_ext']:.3f} "
           f"Wink={rep['full_year']['Winkler']:.3f} cov={rep['full_year']['coverage']:.3f} | "
-          f"JF MAE={rep['jan_feb']['MAE']:.4f} Wink={rep['jan_feb']['Winkler']:.3f}")
+          f"L70d MAE={rep['last_70d']['MAE']:.4f} | JF MAE={rep['jan_feb']['MAE']:.4f}")
 
     cal_df = oof_cal
     if args.cqr_mode == 'rolling_asym':
