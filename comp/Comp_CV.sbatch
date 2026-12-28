@@ -38,7 +38,7 @@ export MKL_NUM_THREADS=1
 export OPENBLAS_NUM_THREADS=1
 
 _stage="${COMP_STAGE:-all}"
-_run="${COMP_RUN:-ablation_r5_phase1}"
+_run="${COMP_RUN:-ablation_r6_phase2}"
 _jobs="${SLURM_CPUS_PER_TASK:-16}"
 
 echo "============================================================"

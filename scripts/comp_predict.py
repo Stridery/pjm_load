@@ -16,18 +16,15 @@ import pandas as pd
 
 from comp import config as C
 from comp import cv, data, features as F, intervals, submit
-from comp.models import Phase1Forecaster
+from comp.models import Phase2EnsembleForecaster
 
 
-def make_production_model(target_mode='asinh', preset='tuned', window_days=(120, 270, None)):
-    return Phase1Forecaster(
-        feature_cols=C.FEATURES_F2,
+def make_production_model(use_ens_std=False):
+    return Phase2EnsembleForecaster(
+        weights={'lgbm': 0.45, 'xgb': 0.35, 'mlp_hr': 0.20},
+        feature_cols=C.FEATURES_GOLD,
         quantile_cols=C.QUANTILE_FEATURES_LEAN,
-        bagging=True,
-        target_mode=target_mode,
-        preset=preset,
-        window_days=window_days,
-        monotone=True,
+        use_ens_std=use_ens_std,
         threads=1,
     )
 
@@ -37,8 +34,8 @@ def main():
     ap.add_argument('--train', default=C.TRAIN_CSV)
     ap.add_argument('--test', default=C.TEST_CSV)
     ap.add_argument('--out', default=os.path.join(C.RUN_ROOT, 'submission.csv'))
-    ap.add_argument('--target-mode', default='asinh', choices=('huber', 'asinh', 'asinh_huber_blend'))
-    ap.add_argument('--cqr-mode', default='asym_regime',
+    ap.add_argument('--use-ens-std', action='store_true')
+    ap.add_argument('--cqr-mode', default='asym_horizon',
                     choices=('raw', 'sym_horizon', 'asym_horizon', 'asym_regime',
                              'asym_horizon_winter', 'rolling_asym'))
     ap.add_argument('--jobs', type=int, default=None)
@@ -47,13 +44,13 @@ def main():
     if not os.path.exists(args.test):
         raise SystemExit(f"Test CSV not found: {args.test}")
 
-    fcols = C.FEATURES_F2
+    fcols = C.FEATURES_GOLD
     qcols = C.QUANTILE_FEATURES_LEAN
 
     df, n_train, stats = data.load(train_csv=args.train, test_csv=args.test, clean_solar=True)
     print(f"Loaded train ({n_train} h) + test (48 h) | solar cleaning: {stats}")
 
-    factory = lambda: make_production_model(target_mode=args.target_mode)
+    factory = lambda: make_production_model(use_ens_std=args.use_ens_std)
 
     df_tr_only = df.iloc[:n_train].copy()
     oof_cal, rep, secs = cv.run_rolling_cv(

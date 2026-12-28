@@ -1,9 +1,11 @@
 """Configuration for the INFORMS ENRE 2026-27 LMP Forecasting Challenge (PG&E & Amperon).
 
 Standalone package configuration (zero imports from, and zero coupling to, src/).
-Strict Direct 2-Horizon (Day+1 vs Day+2) information barrier:
-  - Day+1 (horizon d=1): lmp and fuel_price lags >= 24 h; rolling stats frozen at Day 0 hr 23.
-  - Day+2 (horizon d=2): lmp and fuel_price lags >= 48 h; rolling stats frozen at Day 0 hr 23.
+Phase-2 locked golden feature contract:
+  - FEATURES_GOLD (42 cols)        : F0 (35 cols with 5-block OOF exog_resid) + 7 net-winning
+                                     Day-Ahead SCUC cross-hour / lead / 48h / BESS features.
+  - QUANTILE_FEATURES_LEAN (20 cols): Decoupled uncertainty-only feature set for Q05/Q95
+                                     residual quantile trees (prevents 5%-tail overfitting).
 """
 
 import os
@@ -39,27 +41,13 @@ SOLAR_LOCAL_RATIO = 0.40
 CURTAIL_NET_KINK = 4.0          # below 4.0: solar curtailment regime (51% negative below 3.0)
 SCARCITY_LOAD_KINK = 10.0
 
-# --- Feature Specifications (Phase 1 Surgical Pruning) ----------------------------------------
-ANCHOR_FEATURES_PIECEWISE = [
-    'net_scaled_x_fuel',
-    'curtail_hinge',
-    'curtail_hinge_sq',
-    'solar_pen_sys',
-    'load_excess_10_sq',
-    'fuel_lag',
-    'load_system',
-    'lmp_lag_min',
-    'lmp_7d_same_hr_mean',
-    'load_delta_lag',
-]
-
-# F0: Round-1 champion baseline (35 features)
+# --- Locked Phase-1 Golden Feature Sets -------------------------------------------------------
 FEATURES_F0 = [
     'lmp_lag_min',
     'lmp_lag_next',
     'lmp_7d_same_hr_mean',
     'lmp_lag_168h',
-    'exog_resid_lag',
+    'exog_resid_lag',           # strictly 5-block OOF Ridge residual (zero training lookahead!)
     'fuel_lag',
     'net_scaled_x_fuel',
     'solar_pen_sys',
@@ -84,7 +72,7 @@ FEATURES_F0 = [
     'lmp_cutoff_h23',
     'lmp_7d_same_hr_std',
     'lmp_prev_7d_iqr',
-    'exog_resid_7d_mean',
+    'exog_resid_7d_mean',       # strictly 5-block OOF Ridge residual 7d mean
     'fuel_vol_7d',
     'fuel_abs_chg_1d',
     'solar_delta_lag',
@@ -92,16 +80,8 @@ FEATURES_F0 = [
     'hour_cos',
 ]
 
-# F1 (+3 cols -> 38 cols): adds strictly 5-block OOF per-hour adaptive local-level EWMA waves
-FEATURES_F1 = FEATURES_F0 + [
-    'exog_hr_lag',
-    'exog_hr_ewm3d',
-    'exog_hr_ewm7d',
-]
-
-# F2 (+7 cols -> 45 cols): adds ONLY the 7 highest-signal, low-collinearity SCUC cross-hour
-# block/lead/48h-coupling/BESS features (pruned 16 noisy collinear Round-4 extras!)
-FEATURES_F2 = FEATURES_F1 + [
+# Verified 7 net-winning Day-Ahead SCUC & CAISO BESS features -> 42 total point features
+SCUC_WINNING_FEATURES = [
     'day_ov_net',
     'day_mid_net',
     'day_eve_net',
@@ -111,8 +91,9 @@ FEATURES_F2 = FEATURES_F1 + [
     'daily_net_load_range',
 ]
 
+FEATURES_GOLD = FEATURES_F0 + SCUC_WINNING_FEATURES
+
 # Decoupled Lean Uncertainty Feature Set (20 cols) for Q05/Q95 residual quantile trees
-# Prevents 5%-tail overfitting seen when feeding 61 features to quantile boosters!
 QUANTILE_FEATURES_LEAN = [
     'hour',
     'hour_sin',
@@ -136,7 +117,7 @@ QUANTILE_FEATURES_LEAN = [
     'day_eve_net',
 ]
 
-# Physical monotone sign map (valid in BOTH raw LMP space AND strictly-increasing asinh space!)
+# Physical monotone sign map (+1 increases LMP, -1 decreases LMP)
 MONOTONE_MAP_RAW = {
     'load_local': 1,
     'load_system': 1,
@@ -161,41 +142,50 @@ WINTER_WEEKS = frozenset(list(range(53, 61)) + list(range(98, 105)))
 OVERNIGHT_HOURS = frozenset([0, 1, 2, 3, 4, 5, 22, 23])
 EVENING_HOURS = frozenset([17, 18, 19, 20, 21])
 
-# --- LightGBM Hyperparameter Presets ----------------------------------------------------------
-LGBM_CONSERVATIVE = {
+# --- Phase-2 Model Family Hyperparameters -----------------------------------------------------
+LGBM_GOLD = {
     'n_estimators': 1200,
     'learning_rate': 0.03,
     'max_depth': 5,
-    'num_leaves': 20,
-    'min_child_samples': 40,
+    'num_leaves': 24,
+    'min_child_samples': 32,
     'subsample': 0.8,
     'subsample_freq': 1,
     'colsample_bytree': 0.75,
     'reg_alpha': 0.5,
-    'reg_lambda': 10.0,
+    'reg_lambda': 8.0,
     'random_state': SEED,
     'verbosity': -1,
 }
 
-# Balanced higher-capacity preset for 5-block bagged models
-LGBM_TUNED = {
-    'n_estimators': 1400,
-    'learning_rate': 0.025,
-    'max_depth': 6,
-    'num_leaves': 32,
-    'min_child_samples': 25,
+XGB_GOLD = {
+    'n_estimators': 1200,
+    'learning_rate': 0.03,
+    'max_depth': 5,
+    'min_child_weight': 25,
     'subsample': 0.8,
-    'subsample_freq': 1,
-    'colsample_bytree': 0.72,
+    'colsample_bytree': 0.75,
     'reg_alpha': 0.4,
-    'reg_lambda': 6.0,
+    'reg_lambda': 8.0,
+    'tree_method': 'hist',
     'random_state': SEED,
-    'verbosity': -1,
 }
 
-# Lean regularization for quantile residual trees (small effective tail sample size)
+# Fast symmetric oblivious trees (NO slow monotone_constraints on CPU!)
+CB6_GOLD = {
+    'iterations': 900,
+    'learning_rate': 0.05,
+    'depth': 6,
+    'l2_leaf_reg': 8.0,
+    'subsample': 0.8,
+    'random_seed': SEED,
+    'verbose': False,
+    'allow_writing_files': False,
+}
+
+# Lean regularization for quantile residual trees (5%-tail stability)
 LGBM_QUANTILE = {
-    'n_estimators': 1000,
+    'n_estimators': 900,
     'learning_rate': 0.03,
     'max_depth': 4,
     'num_leaves': 15,
