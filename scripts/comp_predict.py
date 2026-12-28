@@ -11,29 +11,23 @@ import pathlib as _pathlib
 _sys.path.insert(0, str(_pathlib.Path(__file__).resolve().parent.parent))
 
 import argparse
-import importlib.util
 import os
 import pandas as pd
 
 from comp import config as C
 from comp import cv, data, features as F, intervals, submit
-from comp.models import EnsembleForecaster
+from comp.models import Phase1Forecaster
 
 
-def make_production_model(reconcile_weight=0.20, interval_mode='oof_point_resid_q'):
-    specs = [
-        (0.35, dict(family='lgbm', target_mode='detrend_ewm7', preset='tuned')),
-        (0.20, dict(family='lgbm', target_mode='raw', preset='tuned')),
-    ]
-    if importlib.util.find_spec('xgboost') is not None:
-        specs.append((0.25, dict(family='xgb', target_mode='detrend_ewm7')))
-    if importlib.util.find_spec('catboost') is not None:
-        specs.append((0.20, dict(family='catboost', target_mode='detrend_ewm7')))
-    return EnsembleForecaster(
-        feature_cols=C.CORE_FEATURES_R4,
-        head_specs=specs,
-        reconcile_weight=reconcile_weight,
-        interval_mode=interval_mode,
+def make_production_model(target_mode='asinh', preset='tuned', window_days=(120, 270, None)):
+    return Phase1Forecaster(
+        feature_cols=C.FEATURES_F2,
+        quantile_cols=C.QUANTILE_FEATURES_LEAN,
+        bagging=True,
+        target_mode=target_mode,
+        preset=preset,
+        window_days=window_days,
+        monotone=True,
         threads=1,
     )
 
@@ -43,9 +37,7 @@ def main():
     ap.add_argument('--train', default=C.TRAIN_CSV)
     ap.add_argument('--test', default=C.TEST_CSV)
     ap.add_argument('--out', default=os.path.join(C.RUN_ROOT, 'submission.csv'))
-    ap.add_argument('--reconcile-weight', type=float, default=0.20)
-    ap.add_argument('--interval-mode', default='oof_point_resid_q',
-                    choices=('regime_resid_q', 'oof_point_resid_q'))
+    ap.add_argument('--target-mode', default='asinh', choices=('huber', 'asinh', 'asinh_huber_blend'))
     ap.add_argument('--cqr-mode', default='asym_regime',
                     choices=('raw', 'sym_horizon', 'asym_horizon', 'asym_regime',
                              'asym_horizon_winter', 'rolling_asym'))
@@ -55,18 +47,17 @@ def main():
     if not os.path.exists(args.test):
         raise SystemExit(f"Test CSV not found: {args.test}")
 
-    fcols = C.CORE_FEATURES_R4
-    dcols = C.DAILY_LEVEL_FEATURES if args.reconcile_weight > 0 else ()
+    fcols = C.FEATURES_F2
+    qcols = C.QUANTILE_FEATURES_LEAN
 
     df, n_train, stats = data.load(train_csv=args.train, test_csv=args.test, clean_solar=True)
     print(f"Loaded train ({n_train} h) + test (48 h) | solar cleaning: {stats}")
 
-    factory = lambda: make_production_model(args.reconcile_weight, args.interval_mode)
+    factory = lambda: make_production_model(target_mode=args.target_mode)
 
-    # Step 1: Fit CQR calibrator strictly on historical Rolling Origin OOF
     df_tr_only = df.iloc[:n_train].copy()
     oof_cal, rep, secs = cv.run_rolling_cv(
-        df_tr_only, n_train, fcols, factory, extra_required=dcols,
+        df_tr_only, n_train, fcols, factory, extra_required=qcols,
         cqr_mode=args.cqr_mode, n_jobs=args.jobs, check_leakage=True,
     )
     print(f"Rolling CV ({secs:.1f}s) | ALL MAE={rep['full_year']['MAE']:.4f} "
@@ -81,11 +72,10 @@ def main():
     calibrator = intervals.NormalizedCQR(mode=args.cqr_mode, alpha=C.PI_ALPHA).fit(cal_df)
     print(f"Fitted CQR ({args.cqr_mode}) params: {calibrator.params}")
 
-    # Step 2: Fit full Day+1 and Day+2 models on all n_train rows and predict 48h test
     pred_parts = []
     for d in C.HORIZONS:
         base_d = F.build_base_horizon_frame(df, d)
-        tr_d, te_d = F.build_fold_data(base_d, d, n_train, fcols, extra_required=dcols)
+        tr_d, te_d = F.build_fold_data(base_d, d, n_train, fcols, extra_required=qcols)
         m = factory()
         m.threads = max(1, min(os.cpu_count() or 4, 16))
         m.fit(tr_d)

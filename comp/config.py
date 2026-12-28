@@ -39,7 +39,7 @@ SOLAR_LOCAL_RATIO = 0.40
 CURTAIL_NET_KINK = 4.0          # below 4.0: solar curtailment regime (51% negative below 3.0)
 SCARCITY_LOAD_KINK = 10.0
 
-# --- Feature Specifications -------------------------------------------------------------------
+# --- Feature Specifications (Phase 1 Surgical Pruning) ----------------------------------------
 ANCHOR_FEATURES_PIECEWISE = [
     'net_scaled_x_fuel',
     'curtail_hinge',
@@ -53,8 +53,8 @@ ANCHOR_FEATURES_PIECEWISE = [
     'load_delta_lag',
 ]
 
-# Round-1 baseline feature set (35 features, kept for exact A/B anchor)
-CORE_FEATURES_R1 = [
+# F0: Round-1 champion baseline (35 features)
+FEATURES_F0 = [
     'lmp_lag_min',
     'lmp_lag_next',
     'lmp_7d_same_hr_mean',
@@ -92,82 +92,51 @@ CORE_FEATURES_R1 = [
     'hour_cos',
 ]
 
-# Round-4 high-signal additions discovered directly in OOF residuals:
-#   1. Per-hour causal adaptive local-detrending state wave (r = +0.180, p < 1e-19!)
-#   2. Day-Ahead SCUC cross-hour block coupling & forward leads (day_eve_net r = +0.160, p < 1e-7!)
-#   3. 48h two-day SCUC coupling + Day-0 neighboring hours & block LMP profile
-#   4. 7d supply-curve covariate deltas + CAISO 3h net-load ramp & BESS spread
-R4_ADDED_FEATURES = [
-    # Per-hour causal adaptive local-level state wave (24 separate per-hour Ridge EWMAs)
+# F1 (+3 cols -> 38 cols): adds strictly 5-block OOF per-hour adaptive local-level EWMA waves
+FEATURES_F1 = FEATURES_F0 + [
     'exog_hr_lag',
     'exog_hr_ewm3d',
     'exog_hr_ewm7d',
-    'exog_hr_ewm14d',
-    # Day-Ahead SCUC same-day block profile & forward lead ramps (100% known in 48h test)
+]
+
+# F2 (+7 cols -> 45 cols): adds ONLY the 7 highest-signal, low-collinearity SCUC cross-hour
+# block/lead/48h-coupling/BESS features (pruned 16 noisy collinear Round-4 extras!)
+FEATURES_F2 = FEATURES_F1 + [
     'day_ov_net',
     'day_mid_net',
     'day_eve_net',
-    'day_mid_sol',
-    'day_eve_net_vs_7d',
     'net_lead1',
-    'net_lead2',
     'load_lead2',
-    # 48h two-day SCUC coupling (Day+1 sees Day+2; Day+2 sees Day+1)
     'other_day_eve_net',
-    'other_day_min_net',
-    # Day-0 neighboring hours & diurnal block LMP levels (strictly <= Day 0 hr 23)
-    'lmp_d0_hm1',
-    'lmp_d0_hp1',
-    'lmp_d0_ov_mean',
-    'lmp_d0_mid_mean',
-    'lmp_d0_eve_mean',
-    # CAISO 7d supply-curve deltas + duck-curve ramp + BESS range
-    'net_load_vs_7d',
-    'load_vs_7d',
-    'solar_pen_vs_7d',
-    'fuel_delta_7d',
-    'lmp_d0_vs_7d',
-    'net_load_ramp_3h',
     'daily_net_load_range',
 ]
 
-CORE_FEATURES_R4 = CORE_FEATURES_R1 + R4_ADDED_FEATURES
-
-# Daily-level reconciliation features
-DAILY_LEVEL_FEATURES = [
-    'd_lmp_lag_min',
-    'd_lmp_lag_next',
-    'd_lmp_7d_mean',
-    'd_lmp_lag_168h',
-    'd_lmp_h23_d0',
-    'd_exog_resid_lag',
-    'd_exog_resid_7d_mean',
-    'd_exog_hr_ewm7d_mean',
-    'fuel_lag',
-    'fuel_delta_7d',
-    'fuel_vol_7d',
-    'daily_mean_load_loc',
-    'daily_max_load_loc',
-    'daily_mean_load_sys',
-    'daily_mean_sol_sys',
-    'daily_mean_net_load',
-    'daily_min_net_load',
-    'daily_net_load_range',
-    'day_eve_net',
-    'day_mid_net',
-    'other_day_eve_net',
-    'daily_mean_curtail',
-    'daily_mean_scarcity',
-    'd_net_x_fuel_lag',
-    'd_load_loc_chg',
-    'd_net_load_chg',
-    'd_sol_sys_chg',
+# Decoupled Lean Uncertainty Feature Set (20 cols) for Q05/Q95 residual quantile trees
+# Prevents 5%-tail overfitting seen when feeding 61 features to quantile boosters!
+QUANTILE_FEATURES_LEAN = [
+    'hour',
+    'hour_sin',
+    'hour_cos',
     'is_weekend',
-    'woy_cos',
     'woy_sin',
+    'woy_cos',
+    'load_local',
+    'load_system',
+    'solar_system',
+    'solar_pen_sys',
+    'curtail_hinge',
+    'load_excess_10_sq',
+    'fuel_lag',
+    'fuel_vol_7d',
+    'fuel_abs_chg_1d',
+    'lmp_lag_min',
+    'lmp_7d_same_hr_std',
+    'lmp_prev_7d_iqr',
+    'load_delta_lag',
+    'day_eve_net',
 ]
 
-# Physical monotone sign map for RAW and DETRENDED (`y - exog_hr_ewm7d`) targets
+# Physical monotone sign map (valid in BOTH raw LMP space AND strictly-increasing asinh space!)
 MONOTONE_MAP_RAW = {
     'load_local': 1,
     'load_system': 1,
@@ -185,15 +154,14 @@ MONOTONE_MAP_RAW = {
 # --- Rolling Origin CV Configuration ----------------------------------------------------------
 CV_FIRST_WEEK = 53
 CV_LAST_WEEK = 104
-LAST_70D_WEEKS = frozenset(range(95, 105))                  # matches old VAL_DAYS=70 (~10 wks)
+LAST_70D_WEEKS = frozenset(range(95, 105))                  # comparable to old VAL_DAYS=70
 JAN_FEB_WEEKS = frozenset([53, 54, 55, 56, 57, 103, 104])   # exact Mid-Jan to Mid-Feb season
 WINTER_WEEKS = frozenset(list(range(53, 61)) + list(range(98, 105)))
 
-# 3 physical diurnal regimes (CAISO)
 OVERNIGHT_HOURS = frozenset([0, 1, 2, 3, 4, 5, 22, 23])
 EVENING_HOURS = frozenset([17, 18, 19, 20, 21])
 
-# --- Tree Hyperparameter Presets --------------------------------------------------------------
+# --- LightGBM Hyperparameter Presets ----------------------------------------------------------
 LGBM_CONSERVATIVE = {
     'n_estimators': 1200,
     'learning_rate': 0.03,
@@ -209,42 +177,34 @@ LGBM_CONSERVATIVE = {
     'verbosity': -1,
 }
 
-# Higher-capacity preset for 17k rows x 60 SCUC/detrend features
+# Balanced higher-capacity preset for 5-block bagged models
 LGBM_TUNED = {
-    'n_estimators': 1600,
+    'n_estimators': 1400,
     'learning_rate': 0.025,
     'max_depth': 6,
-    'num_leaves': 35,
-    'min_child_samples': 20,
+    'num_leaves': 32,
+    'min_child_samples': 25,
     'subsample': 0.8,
     'subsample_freq': 1,
-    'colsample_bytree': 0.70,
-    'reg_alpha': 0.3,
-    'reg_lambda': 5.0,
+    'colsample_bytree': 0.72,
+    'reg_alpha': 0.4,
+    'reg_lambda': 6.0,
     'random_state': SEED,
     'verbosity': -1,
 }
 
-XGB_TUNED = {
-    'n_estimators': 1600,
-    'learning_rate': 0.025,
-    'max_depth': 5,
-    'min_child_weight': 20,
-    'subsample': 0.8,
-    'colsample_bytree': 0.70,
-    'reg_alpha': 0.3,
-    'reg_lambda': 8.0,
-    'tree_method': 'hist',
-    'random_state': SEED,
-}
-
-CATBOOST_D7 = {
-    'iterations': 1600,
+# Lean regularization for quantile residual trees (small effective tail sample size)
+LGBM_QUANTILE = {
+    'n_estimators': 1000,
     'learning_rate': 0.03,
-    'depth': 7,
-    'l2_leaf_reg': 8.0,
+    'max_depth': 4,
+    'num_leaves': 15,
+    'min_child_samples': 50,
     'subsample': 0.8,
-    'random_seed': SEED,
-    'verbose': False,
-    'allow_writing_files': False,
+    'subsample_freq': 1,
+    'colsample_bytree': 0.80,
+    'reg_alpha': 1.0,
+    'reg_lambda': 15.0,
+    'random_state': SEED,
+    'verbosity': -1,
 }

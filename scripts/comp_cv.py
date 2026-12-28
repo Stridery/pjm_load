@@ -1,14 +1,16 @@
-"""Round-4 High-Performance Rolling Origin CV Suite (PACE 16 CPUs, ~10-15 min).
+"""Phase-1 (Round 5) Controlled Systematic Backbone + Feature Pruning Ablation (PACE 16 CPUs).
 
-Tests:
-  1. Per-hour causal adaptive local detrending (`exog_hr_ewm{3,7,14}d`) + Day-Ahead SCUC
-     cross-hour/forward-lead/48h-coupling features (`01` vs `02`)
-  2. Direct Local-Detrended Target `y - exog_hr_ewm7d` (`02` vs `03`)
-  3. Released tree capacity (`num_leaves=35, max_depth=6, min_child=20`) (`03` vs `04`, `05`)
-  4. 3-Regime Separate LightGBMs on detrended target (`06`)
-  5. Heterogeneous model diversity: XGBoost pseudo-Huber (`07`), CatBoost depth-7 RMSE (`08`)
-  6. Clean 3-Family Ensemble + Daily-Level Reconciliation (`09`)
-  7. Ultimate Hybrid + True OOF Point-Residual Quantiles (`10`) + 6-mode CQR ablation
+9 clean, one-factor-at-a-time A/B experiments (~8-12 min on PACE 16 CPUs):
+  01. Round-1 legacy anchor (`F0` 35 cols, single-tail `es=88%`, `regime_resid_q`)
+  02. + Purged 5-Block CV Bagging + FREE OOF-Residual Bagged Lean Quantiles (same `F0`)
+  03. + Feature Set `F1` (38 cols: adds fixed 5-block OOF `exog_hr_lag/ewm3d/ewm7d`)
+  04. + Feature Set `F2` (45 cols: adds 7 clean SCUC block/lead/48h/BESS features)
+  05. + Tuned LightGBM Capacity (`num_leaves=32, depth=6, min_child=25`) on `F2`
+  06. + Per-Hour Median-MAD `asinh` VST (L2 in `asinh` space, median inverse) on `F2`
+  07. + 50/50 Blend of `asinh` VST + `raw Huber(1.8)` on `F2`
+  08. + Multi-Calibration-Window Ensembling `[120d, 270d, full]` (`Huber`)
+  09. + Multi-Calibration-Window Ensembling `[120d, 270d, full]` (`asinh` VST)
+  + Full 6-mode CQR ablation on the top-2 winners!
 
 Reports 4 windows: Full-Year (52wk), Last-70d (Wk 95-104), Exact Jan-Feb, Extended Winter.
 """
@@ -18,7 +20,6 @@ import pathlib as _pathlib
 _sys.path.insert(0, str(_pathlib.Path(__file__).resolve().parent.parent))
 
 import argparse
-import importlib.util
 import os
 import time
 import warnings
@@ -28,11 +29,7 @@ warnings.filterwarnings('ignore', message=".*eval_set.*deprecated.*")
 
 from comp import config as C
 from comp import cv, data, intervals, metrics
-from comp.models import EnsembleForecaster
-
-
-def _has(pkg):
-    return importlib.util.find_spec(pkg) is not None
+from comp.models import Phase1Forecaster
 
 
 def _flat_row(name, subset_dict, elapsed_s):
@@ -65,7 +62,7 @@ def _evening_bias(oof_df):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--stage', default='all')
-    ap.add_argument('--run', default='ablation_r4')
+    ap.add_argument('--run', default='ablation_r5_phase1')
     ap.add_argument('--jobs', type=int, default=None)
     args = ap.parse_args()
 
@@ -74,86 +71,70 @@ def main():
 
     df, n_train, clean_stats = data.load(clean_solar=True)
     origins = cv.rolling_origins(df, n_train)
-    has_xgb, has_cb = _has('xgboost'), _has('catboost')
     print(f"Dataset: {n_train} h ({n_train // 24} days) | Origins: {len(origins)} weekly windows "
-          f"({len(origins) * 48} h) | jobs={args.jobs} | xgb={has_xgb} | cb={has_cb}")
+          f"({len(origins) * 48} h) | jobs={args.jobs}")
     print(f"Solar cleaning stats: {clean_stats}", flush=True)
 
-    f_r1 = C.CORE_FEATURES_R1
-    f_r4 = C.CORE_FEATURES_R4
-    d_cols = C.DAILY_LEVEL_FEATURES
+    f0, f1, f2 = C.FEATURES_F0, C.FEATURES_F1, C.FEATURES_F2
+    q_lean = C.QUANTILE_FEATURES_LEAN
 
     experiments = [
-        # 1. Exact Round-1 anchor
-        ('01_r1_baseline', f_r1, (),
-         lambda: EnsembleForecaster(f_r1, [(1.0, dict(family='lgbm', target_mode='raw', preset='conservative'))])),
+        # 1. Exact Round-1 legacy anchor (single-tail es=88%, F0 35 cols)
+        ('01_r1_legacy_es88', f0, f0,
+         lambda: Phase1Forecaster(f0, quantile_cols=f0, bagging=False, target_mode='huber',
+                                  preset='conservative', window_days=(None,))),
 
-        # 2. Pure A/B of Round-4 per-hour EWMA + SCUC features (conservative LGBM, raw target)
-        ('02_r4_scuc_raw', f_r4, (),
-         lambda: EnsembleForecaster(f_r4, [(1.0, dict(family='lgbm', target_mode='raw', preset='conservative'))])),
+        # 2. Pure A/B: Purged 5-Block Bagging + FREE OOF Bagged Lean Quantiles (same F0!)
+        ('02_p1_5blk_F0', f0, q_lean,
+         lambda: Phase1Forecaster(f0, quantile_cols=q_lean, bagging=True, target_mode='huber',
+                                  preset='conservative', window_days=(None,))),
 
-        # 3. Pure A/B of Adaptive Local-Detrended Target (y - exog_hr_ewm7d)
-        ('03_r4_detrend_cons', f_r4, (),
-         lambda: EnsembleForecaster(f_r4, [(1.0, dict(family='lgbm', target_mode='detrend_ewm7', preset='conservative'))])),
+        # 3. Pure A/B: F0 -> F1 (adds fixed 5-block OOF exog_hr_lag/ewm3d/ewm7d)
+        ('03_p1_5blk_F1_ewm', f1, q_lean,
+         lambda: Phase1Forecaster(f1, quantile_cols=q_lean, bagging=True, target_mode='huber',
+                                  preset='conservative', window_days=(None,))),
 
-        # 4. Released tree capacity (num_leaves=35, depth=6, min_child=20) on detrended target
-        ('04_r4_detrend_tuned', f_r4, (),
-         lambda: EnsembleForecaster(f_r4, [(1.0, dict(family='lgbm', target_mode='detrend_ewm7', preset='tuned'))])),
+        # 4. Pure A/B: F1 -> F2 (adds ONLY the 7 clean SCUC block/lead/48h/BESS features)
+        ('04_p1_5blk_F2_scuc', f2, q_lean,
+         lambda: Phase1Forecaster(f2, quantile_cols=q_lean, bagging=True, target_mode='huber',
+                                  preset='conservative', window_days=(None,))),
 
-        # 5. Released tree capacity on raw target
-        ('05_r4_raw_tuned', f_r4, (),
-         lambda: EnsembleForecaster(f_r4, [(1.0, dict(family='lgbm', target_mode='raw', preset='tuned'))])),
+        # 5. Pure A/B: Tuned LightGBM capacity (num_leaves=32, depth=6, min_child=25) on F2
+        ('05_p1_F2_tuned', f2, q_lean,
+         lambda: Phase1Forecaster(f2, quantile_cols=q_lean, bagging=True, target_mode='huber',
+                                  preset='tuned', window_days=(None,))),
 
-        # 6. 3-Regime separate LightGBMs on detrended target
-        ('06_r4_regime3_detrend', f_r4, (),
-         lambda: EnsembleForecaster(f_r4, [(1.0, dict(family='lgbm', target_mode='detrend_ewm7', preset='tuned', regime_split=True))])),
+        # 6. Pure A/B: Per-Hour Median-MAD asinh VST (L2 in asinh space, exact median inverse)
+        ('06_p1_F2_asinh', f2, q_lean,
+         lambda: Phase1Forecaster(f2, quantile_cols=q_lean, bagging=True, target_mode='asinh',
+                                  preset='tuned', window_days=(None,))),
+
+        # 7. Pure A/B: 50/50 Blend of asinh VST + Huber(1.8)
+        ('07_p1_F2_asinh_hub', f2, q_lean,
+         lambda: Phase1Forecaster(f2, quantile_cols=q_lean, bagging=True,
+                                  target_mode='asinh_huber_blend', preset='tuned',
+                                  window_days=(None,))),
+
+        # 8. Pure A/B: Multi-Calibration-Window Ensembling [120d, 270d, full] (Huber)
+        ('08_p1_mwin_huber', f2, q_lean,
+         lambda: Phase1Forecaster(f2, quantile_cols=q_lean, bagging=True, target_mode='huber',
+                                  preset='tuned', window_days=(120, 270, None))),
+
+        # 9. Pure A/B: Multi-Calibration-Window Ensembling [120d, 270d, full] (asinh VST)
+        ('09_p1_mwin_asinh', f2, q_lean,
+         lambda: Phase1Forecaster(f2, quantile_cols=q_lean, bagging=True, target_mode='asinh',
+                                  preset='tuned', window_days=(120, 270, None))),
     ]
-
-    if has_xgb:
-        experiments.append(
-            ('07_r4_xgb_detrend', f_r4, (),
-             lambda: EnsembleForecaster(f_r4, [(1.0, dict(family='xgb', target_mode='detrend_ewm7'))]))
-        )
-    if has_cb:
-        experiments.append(
-            ('08_r4_cb7_detrend', f_r4, (),
-             lambda: EnsembleForecaster(f_r4, [(1.0, dict(family='catboost', target_mode='detrend_ewm7'))]))
-        )
-
-    # 9. Clean 3-Family Ensemble on detrended target + Daily-Level reconciliation
-    ens_specs = [(0.45, dict(family='lgbm', target_mode='detrend_ewm7', preset='tuned'))]
-    if has_xgb:
-        ens_specs.append((0.35, dict(family='xgb', target_mode='detrend_ewm7')))
-    if has_cb:
-        ens_specs.append((0.20, dict(family='catboost', target_mode='detrend_ewm7')))
-    experiments.append(
-        ('09_r4_ens3_detrend', f_r4, d_cols,
-         lambda: EnsembleForecaster(f_r4, ens_specs, reconcile_weight=0.20, interval_mode='regime_resid_q'))
-    )
-
-    # 10. Ultimate Hybrid (detrended 3-family + raw tuned LGBM) + True OOF Point-Residual Quantiles
-    hyb_specs = [
-        (0.35, dict(family='lgbm', target_mode='detrend_ewm7', preset='tuned')),
-        (0.20, dict(family='lgbm', target_mode='raw', preset='tuned')),
-    ]
-    if has_xgb:
-        hyb_specs.append((0.25, dict(family='xgb', target_mode='detrend_ewm7')))
-    if has_cb:
-        hyb_specs.append((0.20, dict(family='catboost', target_mode='detrend_ewm7')))
-    experiments.append(
-        ('10_r4_ens_hybrid_oof', f_r4, d_cols,
-         lambda: EnsembleForecaster(f_r4, hyb_specs, reconcile_weight=0.20, interval_mode='oof_point_resid_q'))
-    )
 
     full_rows, l70_rows, jf_rows, winter_rows = [], [], [], []
     oofs = {}
     t_start = time.time()
 
-    for idx, (name, fcols, extra_req, factory) in enumerate(experiments):
+    for idx, (name, fcols, qcols, factory) in enumerate(experiments):
         oof, rep, secs = cv.run_rolling_cv(
             df, n_train, fcols, factory, origins=origins,
-            extra_required=extra_req, cqr_mode='sym_horizon',
-            n_jobs=args.jobs, check_leakage=(idx in (0, 1)),
+            extra_required=qcols, cqr_mode='asym_horizon',
+            n_jobs=args.jobs, check_leakage=(idx in (0, 3)),
         )
         oofs[name] = oof
         row_fy = _flat_row(name, rep['full_year'], secs)
@@ -165,9 +146,9 @@ def main():
 
         fy, l70, jf, wi = rep['full_year'], rep['last_70d'], rep['jan_feb'], rep['winter']
         print(
-            f"  [{idx + 1:2d}/{len(experiments)}] {name:22s} | "
-            f"ALL MAE {fy['MAE']:.4f} RMSE {fy['RMSE']:.4f} F1 {fy['F1_ext']:.3f} Wink {fy['Winkler']:.3f} eveME {row_fy['eve_ME']:+.3f} | "
-            f"L70d MAE {l70['MAE']:.4f} | JF MAE {jf['MAE']:.4f} Wink {jf['Winkler']:.3f} | "
+            f"  [{idx + 1}/{len(experiments)}] {name:20s} | "
+            f"ALL MAE {fy['MAE']:.4f} RMSE {fy['RMSE']:.4f} F1 {fy['F1_ext']:.3f} Wink {fy['Winkler']:.3f} cov {fy['coverage']:.3f} eveME {row_fy['eve_ME']:+.3f} | "
+            f"L70d {l70['MAE']:.4f} | JF MAE {jf['MAE']:.4f} Wink {jf['Winkler']:.3f} | "
             f"WIN MAE {wi['MAE']:.4f} Wink {wi['Winkler']:.3f} ({secs:.1f}s)",
             flush=True,
         )
@@ -182,15 +163,13 @@ def main():
     df_winter.to_csv(os.path.join(out_dir, 'scoreboard_winter.csv'), index=False)
 
     best_mae = df_full.sort_values('MAE').iloc[0]['experiment']
-    for nm in dict.fromkeys([best_mae, '10_r4_ens_hybrid_oof']):
-        if nm in oofs:
-            oofs[nm].to_csv(os.path.join(out_dir, f'oof_{nm}.csv'), index=False)
+    best_wink = df_full.sort_values('Winkler').iloc[0]['experiment']
+    for nm in dict.fromkeys([best_mae, best_wink]):
+        oofs[nm].to_csv(os.path.join(out_dir, f'oof_{nm}.csv'), index=False)
 
     cqr_modes = ['raw', 'sym_horizon', 'asym_horizon', 'asym_regime', 'asym_horizon_winter', 'rolling_asym']
     cqr_rows = []
-    for target_nm in dict.fromkeys([best_mae, '10_r4_ens_hybrid_oof']):
-        if target_nm not in oofs:
-            continue
+    for target_nm in dict.fromkeys([best_mae, best_wink]):
         for mode in cqr_modes:
             cal_oof = intervals.cross_fit_cqr(oofs[target_nm], mode=mode, n_blocks=5, alpha=C.PI_ALPHA)
             rep = metrics.dual_report(cal_oof, alpha=C.PI_ALPHA)
